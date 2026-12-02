@@ -1,0 +1,664 @@
+# New API 模型广场 · 分组检测（油猴脚本）
+
+在 New API / new-api 类中转站的「模型广场」页面（`/pricing`、`/models` 等），
+给每个模型卡片的右上角加一个检测按钮：点开列出该模型可用的分组，选一个分组后
+直接调用**游乐场接口** `POST /pg/chat/completions`，用当前登录账号给这个模型发一句
+`hi`，把输出、报错和等待时间显示出来。
+
+- 脚本文件：`new-api-group-detector.user.js`
+- 版本：1.5.2
+- 已验证站点：`https://apichat.budsin.dev/pricing`（BudsAI，新版 QuantumNous/new-api Web UI）、
+  `https://api.203236.xyz/pricing`（汐API，v1.0.0-rc.52）
+- 本地复刻站点端到端测试：`_probe/mock_server.py` + `_probe/test_mock.py` + `_probe/test_endpoint.py`
+
+---
+
+## 1. 安装
+
+1. 浏览器装 Tampermonkey / Violentmonkey。
+2. 打开 Tampermonkey 面板 →「添加新脚本」，把 `new-api-group-detector.user.js`
+   全文粘贴进去保存；或者直接把文件拖进浏览器。
+3. 打开任意站点的模型广场页（例如 `https://apichat.budsin.dev/pricing`），
+   卡片右上角、复制按钮左侧就会出现检测图标（脉冲折线）。
+
+`@match` 写的是 `*://*/*`，因为中转站域名各不相同。但脚本**只会在 New API 系站点
+真正干活**（1.3.5 起）：其他网站既不会出现检测图标，也不会发出任何探测请求。
+
+判定逻辑见脚本第 2.5 节，按顺序：
+
+1. 页面上必须先出现「像模型广场」的东西——带 `复制模型名称` / `複製模型名稱` /
+   `Copy model name` 文案的按钮，或（老版 UI）卡片里有 copy 图标且标题长得像模型名。
+   **没有这个信号就什么都不做，连 `/api/status` 都不会请求。**
+2. 有了信号才发一次 `GET /api/status`，命中任一条即认定是 New API 系：
+   - 响应头带 `X-New-Api-Version`（new-api 在 `main.go` 里全站挂了 `middleware.Version()`）；
+   - 返回 JSON 且含 `quota_per_unit` + `system_name` / `server_address` / `version`。
+3. 都不命中时再看 `GET /api/pricing` 的结构（`data[].model_name` + `usable_group` /
+   `group_ratio` / `supported_endpoint`）。
+4. 仍不命中时，才看页面自身指纹（`<meta name="description" content="... New API ...">`、
+   标题里的 New API、`newapi:` 开头的 localStorage 键）。
+
+识别结果按域名缓存在 `localStorage['nad:site:v1']`：命中缓存 6 小时内不再请求
+`/api/status`，未命中只缓存 30 分钟。
+
+### 识别不准怎么办
+
+- 脚本没在某个 New API 站点上出手：给 `CFG.forceHosts` 加上域名即可跳过识别，
+  例如 `forceHosts: ['api.example.com']`（子域自动包含）。
+- 想让脚本回到「任何站点都注入」的老行为：`CFG.onlyNewApi: false`。
+
+---
+
+## 2. 用法
+
+1. 点卡片上的检测图标 → 浮层列出该模型当前账号可用的分组，右侧 `×1`/`×0.8`
+   是该分组的倍率。
+   - 浮层底部有「全部分组 / 仅模型分组」切换：模型广场的 `/api/pricing` 只会
+     带出**一个** `enable_groups`（服务端已按当前账号过滤过），所以想看账号下
+     其他分组就得切到「全部分组」，未在卡片上标注的分组会置灰——仍然可以点，
+     只是服务端可能返回 `403` 或「无可用渠道」。
+   - 每个模型上次检测用的分组会被记住，并在列表里标记「上次」。
+2. 选分组 → 弹出检测面板，自动发一次请求。面板显示：
+   - 状态：检测中 / 成功 / 失败 / 已取消
+   - 实时计时，以及首字延迟（流式模式下）
+   - 模型输出（含 `reasoning_content` 时单独一块推理区）
+   - **原始响应**（默认折叠）：服务端 SSE 每一帧的 JSON 原文，用来看清「拼接/乱序/截断」
+     到底发生在服务端还是显示层，旁边有「复制原文」按钮
+   - 若输出里又出现了一遍开头（典型的两段硬接），输出框下方会给出橙色提示和
+     「只保留最后一段」按钮，点一下只留正确的那段，原文仍在「原始响应」里
+   - 报错：`[HTTP 状态 · 错误码] 消息`
+   - tokens 用量、总耗时与 TPS（`输出 token ÷ 总耗时`；服务端没给 usage 时按字数估算，
+     前面带 `~`，例如 `TPS ~42.3 t/s`）
+3. 面板底部：指纹检测 / 非流式重试 / 重新检测 / 复制输出 / 关闭。`Esc` 关闭面板，
+   指纹窗口开着时先关指纹窗口；点浮层外部关闭浮层。
+   「非流式重试」用 `stream:false` 再请求一次，跳过流式拼接，直接拿服务端一次性给出的
+   完整正文——流式结果看着别扭时用它对照，面板上会标出「非流式」。
+   「指纹检测」见下一节。
+4. 面板和指纹窗口都是**浮动窗**（1.5.0 起）：不铺半透明遮罩、不挡页面操作，
+   边等结果边翻网页都行。拖动标题栏可以移动，拖右下角的小三角可以缩放，
+   位置和大小按窗口各记一份存进 `localStorage['nad:win:v1']`，下次打开还在原处。
+5. 检测完，卡片上的图标会短暂变绿（成功）或变红（失败），5 秒后恢复。
+
+### 指纹检测（与 lm.ikale.io 同一套方法）
+
+点面板底部的「指纹检测」，弹出的窗口里并排三个输出框，**打开时不会发任何请求**——要你点底
+部的「开始取样」它才逐格去问。
+
+窗口从上到下：
+
+1. **三格输出框**：每一格是独立的一次请求，格子里显示这次模型的原话、解析到多少数字、
+   `完成 / 数字不足 / 已截断 / 出错 / 已停止` 状态，以及这一格自己耗时。哪一格失败，点那
+   一格里的按钮就只补这一格。
+2. **设置项**（照抄原站）：流式输出、并行请求、宽松模式（够了就停 / 超了裁剪）、取样后自
+   动验证、推理强度。1.5.0 起这五项排成**一行**（`flex-wrap: nowrap`，窗口太窄时这一行
+   可以横向滚动，不会折成两行把输出框挤小）。1.5.1 起推理强度有 9 档：
+   默认 / none / minimal / low / medium / high / xhigh / max / ultra（不同站点的上游可能只认
+   前面几档，填了不认识的值由站点决定是否忽略）。
+   **开关状态会被记住**：关掉窗口、甚至刷新页面，下次打开还是你上次关窗口时的样子
+   （存在 `localStorage['nad:fp-opts:v1']`，跟模型、分组无关，是全站通用的一份）。
+3. **排名**：直接就是「库内相近模型」排名条（1.5.2 起上面的结论块已删除）。第一名加粗、
+   进度条绿色；你选的那个模型整行绿色并标「· 所选模型」。缺概率时那一列显示 `—`，
+   表头会注明「只有 N/3 条有效样本，只排名不给概率」。
+4. **底部按钮**：更新样本库 · 复制结果 · 关闭 · 验证 · 开始取样（Object 顺序与位置同截图）。
+
+窗口右上角两个按钮：**–** 最小化成一行小方框（标题 + 「状态 · 已取 N/3 · 耗时 · tps」），
+再点一次回到原来的位置和大小；**×** 关闭。检测面板同样有这两个按钮。
+
+指纹窗口本身也是浮动窗：拖标题栏移动、拖右下角缩放、不挡页面点击，位置和大小记在
+`localStorage['nad:win:v1']` 的 `fp` 键下（检测面板记在 `detect` 键下）。
+
+取样时输出框下方那一行提示只放统计：**已获取 N 个 · 耗时 · tps**（1.5.1 起不再出现
+「每格拿到回复就更新」「样本库已更新」这类说明文字，要提示的错误仍会显示）；
+设置项和结论之间原本还有一段「概率是库内相对值…」的说明，1.5.1 已删除。
+
+每一格自己的信息（1.5.2 起）：标题「样本 N」**右边直接跟拿到多少个数字**（例如「样本 1 218 个」，
+鼠标停上去能看到「问 301 个、至少需要 166 个」），脚下那一行只放**这一格的耗时 · tps**，
+右边是「重新取样 / 重试」按钮。原先脚下那行「问 301 个 · 需要 ≥166 · 解析 2351 个」已经拆掉。
+
+原站设置面板里还有几项没有搬过来，原因是脚本跑在中转站的游乐场接口上、没有自己的
+API Key 配置：
+
+| 原站设置 | 这里 | 原因 |
+| --- | --- | --- |
+| 接口地址 / API Key / 模型 / 接口协议 / 服务等级 | 不需要 | 接口、模型都来自当前卡片和你选的分组，登录态用页面自己的 |
+| 配置预设（导入导出） | 不需要 | 没有需要保存的连接配置 |
+| 分词器探测 | 未实现 | 要在取样之外另发约 12 个请求，对中转站和额度都不友好；原站也默认关闭 |
+| 图片模式 | 未实现 | 样本库是用文字提示词采集的，图片模式本来就会偏离 |
+
+#### 取样方式照抄原站
+
+- 每题要的数字个数不是固定的：从 **292–332** 里随机抽 3 个互不相同的目标数（原站就是这么
+  做的），三格各问一个数。
+- 提示词模板、语种（中/英/日/韩/法五种随机）、分隔符都取自原站公开的模板文件。
+- 每条回复的「有效数字」判定照抄原站的解析器：**先按字母把文本切段，只保留 1–355，再取最
+  长的那一段**（不是全篇所有数字）。所以模型在开头写「好的，下面是 300 个数字：」不会污染
+  数据，「1, 2, 3 ... 355」里混进来的 400/999 会被丢掉。
+- 一条回复至少要有 `max(80, ⌈目标数 × 0.55⌉)` 个有效数字才算「有效」。
+
+#### 判定算法照抄原站
+
+脚本内置的 `FP_ENGINE` 就是原站 `worker.js` 的算法（原样内嵌，不是简化版）：
+
+1. 每个样本先算 4 类特征——355 桶频次直方图（sqrt 归一化）、分块 + mod 10 直方图、位置多
+   项式矩（前/中/后段的重心与离散度）、差分与游程特征（相邻差、迈步大小、邻近对占比）。
+2. 标准化后用 LDA 权重投影，与样本库里每个模型参考向量的**最近 7 个距离取平均**（欧氏），
+   得到 `score`；三个子分数按 0.5 / 0.25 / 0.25 混合，再加 positional 分支 0.5/0.5 blend。
+3. `probability` 用共享检测器里带的标定参数做 **ranking-temperature softmax**（当前库
+   `τ ≈ 5.037`），这是原站「库内相对概率」的来源；不是简单 softmax。
+4. 先做 **model_like 判断**：三条样本的自相关中位数、小步占比、邻近对占比都超出语言模型的
+   经验范围时，判 `不像语言模型`（常见于程序生成、排序、打乱的数字），此时**不给排名**——
+   这是原站的行为，不是脚本 bug。
+5. 有效样本 1–2 条时走 `partial` 分支：只给候选排名、不给概率，窗口顶部标「部分样本排名」。
+
+#### 样本库与「更新样本库」
+
+样本库、共享检测器、分词器库都是原站 `https://lm.ikale.io/data/` 下的公开文件（带
+`Access-Control-Allow-Origin: *`，浏览器里可以直接跨域取），首次下载约 6 MB：
+
+| 文件 | 作用 |
+| --- | --- |
+| `manifest.json` | 分片清单（文件名带内容哈希，必须从清单读，不能猜） |
+| `unified_bank.json` | 79 个模型的参考向量 + 标定参数 |
+| `shared_detector.bin` | LDA 权重、参考矩阵、`tau`（分 2 片 zstd） |
+| `tokenizer_bank.json` | 分词器痕迹库 |
+
+- **目录结构**：清单在 `data/manifest.json`，它列出的 `.zst` 分片在 **`data/chunks/`** 下，
+  不是和清单同级的根目录（1.4.1 修的就是这一点，1.4.0 拼出来的是
+  `data/unified_bank.json.xxx.0.zst`，线上 404）。脚本先按 `chunks/` 找，只有那里 404 才退回
+  根目录，方便你把文件平铺到自建目录里。
+- 首次打开会下载并缓存进 **IndexedDB**（库名 `nad-fp-lib-v1`），之后直接用本地缓存，不再
+  重复下载；换浏览器/清缓存会重下一次。
+- 底部「更新样本库」= 强制重下（跨域缓存已经被仓库标记为 `immutable`，所以要绕过缓存重新
+  取一遍）；原站更新了库、或你想确认本地库是不是最新时点它。
+- 库的构建时间会显示在窗口顶部的 chip 上（如「样本库 79 个模型 · 构建于 2026-12-01」）。
+
+想离线或自建：把 `CFG.fpDataBase` 改成你自己的目录地址即可（目录结构要与原站一致，
+即清单放根、分片放 `chunks/`；或者全部平铺在根目录也行）。
+
+#### 为什么有时候「和原站结果不一样」
+
+复刻的是**方法**，不是同一份随机取样，所以：
+
+- 每次问的目标数、每格用的提示词语种、模型这次写出的数字，都是随机的；同一条线路连测两
+  次，概率本来就会有波动。
+- 原站窗口里如果换了模型/接口地址，结果当然不同；脚本这边用的是当前卡片上的模型名 + 你选
+  的分组。
+- 中转站改写提示词、截断上下文、`max_tokens` 太小、温度被强随机化，都会让分布偏离——这时
+  结论会明显偏低或判「不像语言模型」。
+- 拿同一句话问一个渠道三次，若三次结果差很多，说明该渠道背后可能不止一个模型（或者在做
+  负载均衡），这本身就是有用的信息。
+
+验证：用原站公开的 79 个模型参考样本逐条回放，脚本的判定 **79/79 全部命中**（每条 top1 概
+率 99.9%–100%），与原站 `worker.js` 的输出一致。
+
+**这只是统计推断，不是确凿证据。**
+
+---
+
+## 3. 它到底发了什么请求
+
+```http
+POST /pg/chat/completions HTTP/1.1
+Content-Type: application/json
+Authorization: Bearer <dashboard access token>   ← 有就带，没有就靠 cookie
+New-Api-User: <user id>                          ← 抓到就带（老版网关需要）
+
+{"model":"<模型名>","group":"<分组>","messages":[{"role":"user","content":"hi"}],"stream":true}
+```
+
+- `/pg/chat/completions` 是 new-api 的游乐场路由，鉴权走 **dashboard 用户身份**，
+  不需要 API Key。新版通过 `Authorization: Bearer <JWT>` 认人，这个 JWT 只活在
+  前端内存里，由 axios 拦截器挂上去，所以脚本在 `document-start` 就钩住
+  `fetch` 和 `XMLHttpRequest`，抓最近一次出现的 `Authorization`（以及 `New-Api-User`）。
+- 抓不到、或者它过期了（401），脚本会调一次 `POST /api/user/auth/refresh`
+  用 HttpOnly 的刷新 cookie 换新的 token，再重试一次。这条路径仅在有
+  `new_api_has_session` cookie 时尝试，且 8 秒内只试一次，避免和页面自身的
+  token 轮换打架。
+- 老版本站点是 cookie 会话，同源 `fetch` 自动带 cookie，无需额外处理。
+- 站点部署在子路径（如 `/newapi/pricing`）时会自动补前缀重试一次。
+
+### 接口地址与 404 的两种来源
+
+新版 new-api 里，`POST /pg/chat/completions` 的 **404 有两种完全不同的含义**，
+脚本分别对待：
+
+| 响应 | 含义 | 脚本行为 |
+| --- | --- | --- |
+| `404 {"error":{"message":"Invalid URL (POST /xxx)"}}` | 路由根本没注册（`controller.RelayNotFound`） | 认为接口地址不对，试一次老路径 `/api/playground/chat/completions` |
+| `404 {"error":{"message":"当前请求可用的分组中未配置模型 xxx","code":"model_not_found"}}` | 路由在，但这分组下没配该模型的渠道（`service/channel_select.go`） | 保持当前路径，把它当业务错误展示 |
+| `200 text/html` | 落到前端 SPA 兜底（未注册的非 `/api`、`/v1` 路径） | 同「路由不存在」 |
+| `404` 且响应体为空 | 路由不存在 | 同「路由不存在」 |
+
+只有「路由不存在」才会切换到老路径，**而且这个回退不跨检测记忆**——1.3.0 曾把
+404 一律当成路由缺失并用一个全局游标永久记住回退结果，导致一次业务性 404 之后
+所有检测都打到 `/api/playground/chat/completions`，在只有 `/pg` 的站点上恒定报
+`404 Invalid URL (POST /api/playground/chat/completions)`。1.3.1 修掉了这个问题。
+
+如果两条候选路径都不存在，脚本会直接给出结论（`ENDPOINT_NOT_FOUND`），而不是
+把网关的 `Invalid URL` 原文抛给你。这种情况下可以把脚本顶部的
+`CFG.pgEndpoint` 手动设成站点实际用的路径——打开站点的游乐场页面，在浏览器
+Network 面板里看它 POST 的是哪个地址即可。
+
+---
+
+## 4. 参数
+
+脚本顶部的 `CFG`：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `prompt` | `'hi'` | 发送的内容 |
+| `timeoutMs` | `120000` | 单次检测超时 |
+| `maxTokens` | `null` | 填数字则附带 `max_tokens` |
+| `temperature` | `null` | 填数字则附带 `temperature` |
+| `stream` | `true` | 流式；关掉就是整段返回，没有首字延迟 |
+| `pricingTtl` / `groupsTtl` | `120000` / `60000` | 分组信息缓存时长 |
+| `markResetMs` | `5000` | 卡片图标变色保留时长 |
+| `rememberGroup` | `true` | 记住每个模型上次的分组 |
+| `pgEndpoint` | `''` | 手动指定游乐场接口路径；留空则用 `/pg/chat/completions` |
+| `splitThink` | `true` | 正文里夹带 `<think>…</think>`（网关开了「思考内容转正文」）时，把标记内的部分拆到「推理过程」 |
+| `rawLimit` | `20000` | 面板里保留的原始响应字符数上限 |
+| `onlyNewApi` | `true` | 只在识别为 New API 系站点时注入；`false` = 回到任何站点都注入 |
+| `onlyPlazaPage` | `true` | 只在「模型广场」列表页工作；`false` = 详情页/其他页也注入 |
+| `plazaPaths` | `['/pricing','/models','/model-market','/modelmarket','/model-list']` | 哪些路径算「模型广场」；匹配到但后面还带 `/xxx` 的是详情页，不算 |
+| `forceHosts` | `[]` | 站点识别不准时强制启用，如 `['api.example.com']`（含子域） |
+| `siteTtl` | `21600000` | 站点识别结果缓存时长（6 小时） |
+| `fpProbes` | `3` | 指纹检测：并排几个输出框（每个框 = 一次独立请求）；原站是 3，改多了原站只按前 3 条算 |
+| ~~`fpCount`~~ | — | 1.4.0 起已删除：目标数改为照原站从 292–332 随机抽 |
+| `fpMaxTokens` | `8192` | 指纹检测：单条请求的 `max_tokens`（与原站一致；思考型模型会先花掉一部分） |
+| `fpTimeoutMs` | `180000` | 指纹检测：单条请求的超时（写数字比普通对话慢） |
+| `fpDataBase` | `''` | 指纹检测的样本库地址，留空 = `https://lm.ikale.io/data/`；可指向自建目录 |
+| ~~`fpMinPerProbe`~~ | — | 1.4.0 起已删除：最低数字数改为照原站 `max(80, ⌈目标数×0.55⌉)` |
+| ~~`fpMinTotal`~~ | — | 1.4.0 起已删除：原站按「每条是否达标」判定，不再设合计门槛 |
+| ~~`fpBeta`~~ | — | 1.4.0 起已删除：`β`/`τ` 改用原站共享检测器里带的标定值 |
+| `debug` | `false` | 打开后控制台打印注入/请求日志 |
+
+---
+
+## 5. 输出「两句话粘在一起」是怎么回事
+
+面板里出现「半句开场 + 一段第一人称思考 + 完整答案」这种粘接（例如
+`Hi! How canWe're asked to respond to "hi". ...Hi! How can I help you today?`），可能是五种来源，
+面板上都能区分：
+
+1. **服务端把两段生成接在了一起**（最常见）。上游渠道中途失败/超时后，new-api 会按
+   `service.DecideRelayRetry` 换渠道再试，第二次的正文接在第一次已发出的正文后面，
+   客户端收到的就是两段拼接。特征：输出里出现了一遍重复的开头，1.3.2 会在输出框下面
+   给出提示；展开「原始响应」能看到帧与帧之间就是硬接的。
+2. **上游把思考内容当正文发了回来**。模型把「先自问自答再给答案」的过程都写进了
+   `content`（`We're asked to respond to "hi". User language is English. Need direct concise.`
+   这类第一人称独白就是思考，不是给你的回复）。1.3.4 起脚本会认出这段是思考，
+   并在提示里点名，不会再简单归因成「网关重试」；如果你在对同一模型点过
+   「非流式重试」后仍然如此，就更说明是上游原样返回的，跟流式拼接无关。
+3. **网关开了「思考内容转正文」**（`channel_settings.thinking_to_content`）。rc52 的
+   `relay/channel/openai/relay-openai.go` 会把 `reasoning_content` 改写成
+   `<think>\n…\n</think>\n` 塞进 `content`。1.3.2 起脚本按标记拆开：标记内进「推理过程」，
+   标记外才是「模型输出」；标记被切在两个分片里也能识别（`tailPrefixLen` 留半截尾巴）。
+4. **流里额外带了整段快照帧**（`choices[0].message.content` 而非 `delta.content`）。
+   早期版本会把它当增量再追加一遍，造成重复；1.3.2 的 `mergeSnapshot` 只补缺口。
+5. **分片之间直接粘连**（如 `"Hi! How can"` + `"import? What can I help you with?"`），
+   拼成 `Hi! How canimport? ...`。正常的流式切词不会把两个长单词粘成一串，
+   1.3.3 起会在输出框下方提示，并给出「非流式重试」——用 `stream:false` 再拿一次
+   服务端一次性给出的完整正文，两边一对比就能确认是不是流式环节被拼坏了。
+
+第 3、4 种脚本已处理，第 1、2、5 种只能由站点侧修——脚本能做的是如实展示 + 给出提示。
+判断方法：展开「原始响应」，
+- 帧里就是 `Hi! How can` 紧跟 `This is a simple greeting...` ⇒ 服务端发的，站点/上游的问题；
+- 帧里是干净的 `<think>` 包裹或只有正常增量 ⇒ 显示层的问题，把该段原文发我即可。
+
+同一个模型在站点自带的游乐场里发同样一句 `hi`（同分组），如果也是这个结果，
+也能确认与脚本无关。
+
+---
+
+## 6. 常见报错
+
+| 现象 | 原因 |
+| --- | --- |
+| `HTTP 401 · AUTH_UNAUTHORIZED` | 没登录，或登录态刚过期。登录后在页面里刷新一次（脚本需要重新捕获 token）。 |
+| `HTTP 403 · ...GROUP_ACCESS_DENIED` | 该分组不在当前账号可用分组内，或分组下没有这个模型的渠道。 |
+| `HTTP 500 · model_not_found`（正文「当前分组 X 下对于模型 Y 无可用渠道」） | 服务端没有为该分组的这个模型配置渠道。 |
+| `HTTP 404 · model_not_found`（正文「当前请求可用的分组中未配置模型 X」） | 同上，rc.52 起这种「无渠道」也返回 404；脚本按业务错误展示，不会切接口。 |
+| `HTTP 404 · ENDPOINT_NOT_FOUND` | 站点确实没有游乐场接口（`/pg` 与老路径都不可用）。可在游乐场页面看 Network 里真实的请求地址，填到 `CFG.pgEndpoint`。 |
+| `请求超时` | 上游太慢或卡住，`CFG.timeoutMs` 后自动中断。 |
+| 浮层提示「没有读取到可用分组」 | 未登录（`/api/pricing` 拿不到 `usable_group`），或该模型确实没有可用分组。 |
+
+---
+
+## 7. 图标被「详情」之类的控件压住
+
+有些站的模型卡片会把「详情」按钮钉在卡片右上角（`position:absolute` + `top/right`），
+或者把复制按钮本身写成绝对定位。旧版脚本的做法是「整份克隆复制按钮的 class」，
+一旦那个 class 带定位属性，检测图标就会和「详情」落在同一个坐标上，被压在下面点不到。
+
+1.3.6 改成不再克隆 class，只借视觉参数：
+
+1. **不再抄 class**：`makeButton()` 用自己的一套 inline style（`inline-flex`、26px 见方、
+   `border-radius:6px`、透明底、hover 时浅灰底），只从复制按钮借**尺寸 / 圆角 / 文字颜色**，
+   复制按钮有边框时再借**边框**，让它跟旁边的按钮看着是一套。
+2. **插入位置**：仍然插在复制按钮前面（同一行，视觉上就在它左侧）。
+3. **自动让位**：插入 60ms 和 900ms 后各量一次位置，命中下面任一情况就把图标改成
+   `position:absolute` 摆到卡片右上角、紧贴复制按钮左侧，并抬高 `z-index`：
+   - `elementFromPoint(按钮中心)` 不是自己 → 被别的元素盖住了；
+   - 与卡片里其它按钮矩形相交 → 和「详情」挤在一起了；
+   - 超出卡片边界 → 被父容器 `overflow:hidden` 裁掉了。
+   每次让位再多让开 6px、`z-index` 加 20，最多 4 次。
+4. **复制按钮本身是定位元素时**（`absolute` / `fixed`），一插进文字流就会离得很远，
+   这时直接按卡片坐标把它摆到复制按钮左侧（实测间距 8px 左右）。
+
+如果某个站还是被挡住，把 `CFG.debug` 设成 `true`，控制台会打出每次注入与让位的位置，
+把这行日志发我即可。
+
+---
+
+## 8. 验证记录
+
+本地复刻站（`_probe/mock_server.py`，13 张同构卡片 + 三只接口 + 各种错误分支）
+用 Playwright（Edge）跑 `_probe/test_mock.py`：
+
+- 注入：13 张卡片 / 13 个按钮，`card-header` 子节点顺序 `[图标, 标题, DETECT, 复制按钮]`，检测按钮就在复制按钮左侧。
+- 未登录：面板显示 401 文案与登录提示。
+- 已登录：正常流式（0.36s，首字 0.02s，内容正确）、推理模型多出推理区、
+  500 展示原始响应、403 展示分组提示、慢响应 4.36s 首字 4.01s。
+- 1.3.2 专项（think 拆分 / 快照去重 / 拼接提示）：
+  - `mock-think`（正文带 `<think>` 且标记被切成 `"<thi"` + `"nk>…"`）→ 推理区
+    「先想一下：打个招呼就好。」、输出「你好！有什么可以帮你的？」，标记无残留。
+  - `mock-snapshot`（delta 之后追加整段 `message.content` 快照）→ 输出
+    「你好！我在的，有事尽管说。」，没有重复。
+  - `mock-concat`（复刻用户截图的两段硬接）→ 原样展示 + 输出框下方给出拼接提示，
+    点「只保留最后一段」后正文变成 `Hi! How can I help you today?`，原文仍在「原始响应」里。
+  - 「原始响应」区在成功与失败时都能展开，内容为服务端 SSE 每帧原文。
+- 1.3.3 专项（分片粘连检测 + 非流式对照，`_probe/test_seam_ui.py`）：
+  - `mock-seam` 流式返回 `"Hi! How can"` + `"import? What can I help you with?"` 两个
+    无空格粘连的分片 → 输出框下方提示「有两个分片直接粘在了一起（…Hi! How can | import?
+    What can I…）」，同时自动展开「原始响应」。
+  - 点「非流式重试」后用 `stream:false` 再请求一次，正文变成完整的
+    `Hi! How can I help you today?`，粘接提示消失，顶部多出「非流式」标记。
+- 1.3.4 专项二（正文混进思考，`_probe/test_leak_ui.py`）：
+  - `mock-leak` 复刻用户第三张截图（`Hi! How canWe're asked to respond to "hi". … Just greet
+    and offer help.Hi! How can I help you today?`）→ 提示里点明「中间那段读起来像模型自己的
+    思考过程」，而不是笼统归因于网关重试。
+  - 点「非流式重试」后服务端整段 body 仍是这个样子 → 提示追加「这次是非流式一次性返回的，
+    说明服务端返回的正文本身就是这个样子，不是脚本拼接的问题」。
+- 1.3.6 专项（遮挡 / 让位，`_probe/test_overlap_scenarios.py`）：用真站 CSS + 真站卡片结构复刻三种
+  「压住图标」的写法，每张卡片检查「按钮存在 / 中心点命中自己 / 与相邻按钮矩形不相交 / 在复制按钮左侧」：
+
+| 场景 | 卡片写法 | 实测（3 张卡片全部通过） |
+| --- | --- | --- |
+| S1 | 「详情」绝对定位钉在卡片右上角，压在图标自然位置上 | 图标仍在复制按钮左侧（间距 8px），未被遮挡 |
+| S2 | 复制按钮自己就是 `absolute; top-2; right-10` | 按卡片坐标摆到复制按钮左侧（间距 8px），`data-nad-placed="corner"` |
+| S3 | 卡片头部 `overflow:hidden` + 宽度吃紧 | 图标未越界，与复制按钮相邻（间距 8px） |
+
+- 1.3.6 复刻站几何（`_probe/mock_workbench.py` + `test_workbench_geometry.py`，用真站
+  `index.06f33d4dab.css` 与真站卡片 DOM）：6 张卡片 × 3 种视口（1440 / 1100 / 900 宽）
+  → 图标 28×28、`leftOfCopy=true`、`topIsSelf=true`（中心点命中自己，没被「详情」盖住）、
+  `gapToCopy=8`、`gapToDetails=6`、`crossesDetails=false`、`inCard=true`、无异常。
+
+> 真站 `www.dahanxingbang.com/pricing` 需要登录才渲染卡片（`/api/status` 返回
+> `X-New-Api-Version: orbit-home-20261127`，`system_name="大汉 API"`），因此本轮用复刻站验证，
+> 对真实站只发了 1 次 HTML 与 1 次 `/api/status` 探测，没有批量访问。
+
+- 「全部分组」切换列出 `default/svip/vip`，未启用组置灰；再点同一按钮可收起浮层。
+- 深色主题 `data-theme="dark"` 生效；分页新插入的卡片自动注入；无 JS 异常。
+
+- 站点识别专项（`_probe/test_site_guard.py` / `test_site_guard_real.py`，验证 1.3.5 的「只在新 API 站点显示」）：
+
+| 场景 | 页面 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| A 真 New API | mock 站 `/pricing`（`/api/status` 带 `X-New-Api-Version`） | 13 张卡片 13 个按钮，只发 1 次 `/api/status` | 13 / 13，status 1 次、pricing 0 次 |
+| A' 刷新 | 同上 | 走缓存，不再探测 | 13 个按钮，status 0 次 |
+| B 普通站点 | shadcn 卡片 + `复制代码` 按钮，接口 404 | 0 按钮、0 UI、0 请求 | 0 / 0 / 0 请求 |
+| C 普通站点（接口像） | 模型样标题 + copy 图标；`/api/status` 是无特征 JSON | 0 按钮、0 UI | 0 / 0，仅 2 次探测请求 |
+| D 伪装广场 | 卡片连「复制模型名称」都照抄，但后端不是 new-api | 0 按钮、0 UI（探测后判定不是） | 0 / 0 |
+
+B/C 场景连探测请求都不发，是因为页面上没有「复制模型名称」这类按钮；
+D 场景发了 `/api/status` 与 `/api/pricing` 各一次，判定失败后不再注入，
+并把结论缓存 30 分钟。
+
+真实无关站点（各访问 1 次，不点击）：
+
+| 站点 | 检测按钮 | UI 宿主 | `/api/status`·`/api/pricing` 请求 | 异常 |
+| --- | --- | --- | --- | --- |
+| `example.com` | 0 | 0 | 0 | 无 |
+| `ui.shadcn.com/docs/components/card` | 0 | 0 | 0 | 无 |
+
+真实 New API 站点（`apichat.budsin.dev/pricing`，只验证注入与浮层，不发 `/pg` 请求）：
+20 张卡片 / 20 个按钮、顺序 `[图标, 标题, DETECT, 复制按钮]`、浮层可开可关。
+
+接口回退专项（`_probe/test_endpoint.py`，验证 1.3.1 的 404 修复）：
+
+- 业务性 404（`model_not_found`）只打 `/pg/chat/completions` 一次就收手，
+  紧接着换一个模型检测仍然成功 —— 说明错误路径没有被记忆下来。
+- 路由真不存在时：先打 `/pg`，再一次 `/api/playground`，随后给出
+  `ENDPOINT_NOT_FOUND` 结论，不再暴露网关的 `Invalid URL` 原文。
+- `200 text/html` 的 SPA 兜底同样识别为「接口不存在」。
+
+真实站点（`_probe/test_inject_lite.py`，只验证注入与浮层，不发 `/pg` 请求）：
+20 张卡片 / 20 个按钮 / 顺序正确 / 浮层列出 `default ×1` / 点击切换开关正常 / 无异常。
+
+### 1.3.7 专项（TPS / 指纹检测 / 详情页与抽屉里的图标）
+
+| 场景 | 脚本 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 检测面板 meta | `_probe/test_mock.py` | 总耗时右侧多一个 TPS | `tokens：输入 8 / 输出 12 / 合计 20 · 总耗时 0.36s · TPS 33.6 t/s` |
+| 指纹检测弹窗 | `_probe/test_fp_ui.py` | 三格取样 → 概率榜单 | 状态「完成」、三格全绿、首名 32.1% 且带「所选模型」标记 |
+| 列表页「详情」抽屉 | `_probe/probe_sheet.py` + `ab_drawer_zindex.py` | 点抽屉里的检测图标能弹出浮层且在最上层 | v1.3.6：`top=DIV.mt-1 flex flex-wrap`（被盖住，看起来像没反应）；v1.3.7：`top=[HOST]` |
+| 抽屉全链路 | `_probe/probe_drawer_e2e.py` | 图标 → 分组 → 检测成功 | `onTop=true`、`state=成功`、`content=你好！有什么可以帮你的？` |
+| 详情页（`/pricing/模型名/`） | `_probe/probe_detail_e2e.py` | 名称右侧图标可点、浮层列出全部分组 | 注入 1 个、`groups=['default','vip']`、点击后面板 `state=成功` |
+
+抽屉那条的根因：`#nad-ui-host` 的 `all:initial` 会把 `z-index` 重置成 `auto`，
+站点自己的抽屉是 `z-index:50`，会把整个 Shadow DOM 层压在下面——浮层其实已经画出来了，
+只是看不见也点不到。1.3.7 给宿主显式加上 `z-index:2147483000`。
+
+真实站点完整链路（`_probe/test_inject.py`，未登录状态发出 1 次匿名请求）：
+`POST /pg/chat/completions` → `401 AUTH_UNAUTHORIZED`，面板正确渲染该报错——
+说明请求格式与接口路径都对，缺的只是登录态。
+
+### 1.3.8 专项（指纹检测被 max_tokens 截断）
+
+现象：指纹检测全部模型都报「有效数字不足：只解析到 81 个（至少要 120 个）」。
+
+原因有两层：
+
+1. 提示词要求一次写 218 个整数，而 `max_tokens` 只有 1600；思考型模型先把一部分预算
+   花在推理内容上，正文写到 81 个左右就被截断（`finish_reason=length`）。
+   81 个数字的信息量太小——用官方参考样本回放，单条 80 个的 top1 只有 0.35，
+   而 218 个能到 0.73。
+2. 旧代码只要第一条样本不够量就整体失败，且不看你已经拿到了多少。
+
+1.3.8 的做法（1.3.9 起改为手动取样，见下一节，这里的「自动补采」已去掉）：
+
+- 默认 `fpCount` 120、`fpMaxTokens` 4096，先按这个量问；
+- 每次采样后看**实际**写出多少：若明显少于要求，就把下一次的问法压到
+  「实际写出量」附近（不再是死板的减半），避免反复被截断；
+- 拿到 20 个以上就算这次采样有效，**部分有效也照常计入**；几次的数字
+  **合并成一份直方图**再比对（抽样模拟显示合并与「各自算再平均」结果几乎相同，
+  合并更省事、方差更小）；
+- 面板的采样明细会写出每次「问了多少 / 拿到多少 / finish_reason」，
+  被截断的那次带「被截断」标记，鼠标悬停还能看到原因。
+
+| 场景 | 脚本 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 单次被截断到 81 个 | `_probe/test_fp_trunc.py` | 自动压小问法，最终出结果 | 81（截断）→ 76 → 114（截断）→ 共 238 个，状态「完成」；只有 238 个样本时排名波动较大，多次运行 top1 命中率约 2/3 |
+| 正常输出 | `_probe/test_fp_ui.py` | 三格取样 → 概率榜单 | 各 120 个、共 360 个、`top1=所选模型`（32.1% / 26.1%，两次运行）、`errs=[]` |
+| 样本量对准确率的影响 | `_probe/sim_score.js` | 总量越大越准 | 96×3=288 个 → 0.88；160×5=800 个 → 0.95；被封顶 81 个 → 0.63 |
+
+### 1.3.9 专项（指纹检测：三格输出框 + 手动开始 / 单格重试）
+
+用户反馈：指纹检测失败率高（`kimi-k3.1-pro` 连打 6 次，前 5 次全是 HTTP 524，唯一成功
+那次只有 160 个数字，仍被判「总量不足」整体失败），而且希望像 lm.ikale.io 那样把每次
+输出分框展示、由用户自己点「开始取样」和「重试」。
+
+1.3.9 的改动：
+
+- **打开窗口不发任何请求**：三个输出框并排，初始都是「待取样」；点底部「开始取样」才逐格
+  顺序跑（不并发，避免一次打太多请求）。取样中按钮变「停止」。
+- **每格独立展示**：格子标题「样本 N」+ 状态胶囊（待取样 / 取样中… / 已完成 / 数字不足 /
+  出错 / 已停止）+ 模型这次的原话 + 「N 个数字 · 耗时 · 被截断」+ 自己的「重试」按钮。
+  失败格里的按钮点下去**只补这一格**，已成功的格子不动。
+- **不再自动补采**：一次点击 = 一次请求，删掉了 `fpRetries` / `fpMaxRequests` /
+  `fpRetryOnShort` 三个自动重试参数（省额度，也不容易被站点当成异常访问）。
+- **524 / 504 / 超时单独归类**：显示「网关超时（HTTP 524）：上游太久没返回，多半是模型
+  思考时间过长」。（1.3.9 曾在这里附带「点重试会改问 60 个」的自动压小，1.4.0 起按原站的做
+  法改回固定目标数，见下一节，故 1.4.0 不再压小。）
+- **不再整体判失败**：只要有 ≥1 格拿到数字就出排名；总量低于 `fpMinTotal` 只提示「样本越少
+  排名越容易偏」。状态用「完成 / 部分完成 / 失败 / 无结果」区分。
+- **单条超时独立**：新增 `fpTimeoutMs`（默认 180s），指纹请求不再受主面板 120s 限制。
+- **修掉一个连带 bug**：`endpointMissing()` 原来把任何 `text/html` 响应都当成「站点没有
+  游乐场接口」，而 Cloudflare 的 524/502 错误页也是 HTML —— 于是一次 524 之后，后面所有
+  采样都报「该站点没有游乐场接口」。现在只有 `404` 或 `200 + HTML` 才算路由缺失。
+- **`fpCount` 160 → 120**：三格合计 360 个，比原来 3×160 更不容易被截断，也更接近
+  官方参考的准确率拐点。
+
+| 场景 | 脚本 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 打开窗口 | `_probe/test_fp_boxes.py` | 0 请求、三格「待取样」 | `calls_before_start=0`、`state=待开始`、`total=0 / 3`、按钮「开始取样」 |
+| 第 1 格返回 524 | 同上 | 该格报网关超时，其余格照常完成，仍出结果 | `state=部分完成`、`total=2 / 3`、第 1 格「网关超时（HTTP 524）…；点重试会改问 60 个」、`verdict` 已出（共 150 个数字） |
+| 点第 1 格「重试」 | 同上 | 只补这一格 | 第 1 格 120 个 → `3 / 3`、`state=完成`、共 270 个、`top1=所选模型 39.3%`；整轮请求数 4（1 次主面板 + 3 次取样） |
+| 每格被截断到 81 个 | `_probe/test_fp_trunc.py` | 自动压小下一格问法，仍出结果 | 81（截断）→ 76 → 114（截断），共 238 个，`top1=所选模型 35.9%` |
+| 正常输出 | `_probe/test_fp_ui.py` | 三格全绿 | 各 120 个、共 360 个、`top1=所选模型 32.1%`、`errs=[]` |
+| 取样中途点「停止」 | `_probe/test_fp_stop.py` | 立刻中断，正在跑的那格标「已停止」，已完成的保留 | `state=已停止（有部分结果）`、第 3 格「已停止」、请求数停在 3 |
+| 窄窗口（900px） | 同上 | 三格仍并排、不溢出 | 每格 215px、对话框 700px、无横向滚动 |
+
+
+
+### 1.4.0 专项（指纹检测：取样方式与判定算法对齐 lm.ikale.io）
+
+用户反馈：指纹检测的结果和原站不一致，希望「把原网站的测量准则和方法原样复刻过来」，
+并在三个输出框下方补上原站的设置项、在「复制结果」左侧加「更新样本库」。
+
+做法不是「调参对齐」，而是把原站的实现搬过来：
+
+- 反编译原站 `worker.js`（9.3 KB，指纹算法自包含）→ 原样内嵌为 `FP_ENGINE`；
+- 从原站 `data/` 取 `unified_bank.json`（79 个模型）、`shared_detector.bin`（LDA 权重 +
+  参考矩阵 + 标定 `tau`）、`tokenizer_bank.json`，脚本运行时跨域下载并缓存进 IndexedDB；
+- 提示词模板、五种语种、`292–332` 随机目标数、数字解析器（按字母切段取最长段）全部照抄；
+- 因此原来的 `fpCount` / `fpMinPerProbe` / `fpMinTotal` / `fpBeta` 四个「简化参数」全部删除，
+  也不再内嵌 78 模型的 355 桶旧库。
+
+| 场景 | 脚本 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 引擎一致性（离线） | `_probe/_test_fp_engine.js` | 官方参考样本能判回原模型 | 79 / 79 命中；`fpParseNumbers` 与原站逐例一致；`tau=5.037`、`bank.built_at == detector.bank_built_at` |
+| 端到端（回放官方样本） | `_probe/test_fp_ikale.py` | 三格跑完给出原模型 | `state=完成`、`3 / 3`、`top1=deepseek-v4.1-flash 100.0%`、`same=1`、`calls_before_start=0`、`errs=[]` |
+| 窗口布局 | 同上 | 三格在上、设置项在下、五按钮 | `nad-fp-opts` 在 `boxes` 之后；底部顺序「更新样本库 / 复制结果 / 关闭 / 验证 / 开始取样」；`更新样本库` 在 `复制结果` 左侧 96px |
+| 删掉的说明文字 | 同上 | 页面里不再出现 | `deleted_sentence_absent=true` |
+| 更新样本库 | 同上 | 重新拉 manifest + 三个分片 | 命中 `manifest.json`、`chunks/unified_bank.json.*.zst`、`chunks/shared_detector.bin.*.0.zst`、`.1.zst` |
+| 单格 524 后重试 | `_probe/test_fp_boxes.py` | 该格报 524，点重试只补这一格 | 第 1 格「网关超时（HTTP 524）…」，重试后 `3 / 3`、`top1=所选模型 100.0%`，整轮 4 次请求 |
+| 采样被截断 | `_probe/test_fp_trunc.py` | 每格标「已截断」，整体判「样本不足」 | 三格各 81 个 → `state=样本不足`、`0 / 3`、未生成排名（与原站 `unscorable` 分支一致） |
+| 自动验证 | `_probe/test_fp_ui.py` | 有效样本不足 3 条时标「待验证」 | `total=2 / 3`、`state=待验证`、不自动出结论 |
+
+### 1.4.1 专项（「更新样本库」报 404）
+
+1.4.0 点「更新样本库」会报
+`下载失败（HTTP 404）：https://lm.ikale.io/data/unified_bank.json.01a9ee62f4e55e53.0.zst`。
+
+原因是分片目录：原站页面里写的是 `let n='./data/'`，清单取 `${n}manifest.json`，而分片取
+**`${n}chunks/${文件名}`** —— 也就是 `data/chunks/unified_bank.json.01a9ee62f4e55e53.0.zst`，
+1.4.0 少拼了这一层。实测路径对照（各 1 次请求）：
+
+| 地址 | 结果 |
+| --- | --- |
+| `data/manifest.json` | 200，列出 5 个分片 |
+| `data/unified_bank.json.01a9ee62f4e55e53.0.zst` | 404 |
+| `data/chunks/unified_bank.json.01a9ee62f4e55e53.0.zst` | 200，772232 字节，`access-control-allow-origin: *` |
+| `data/chunks/shared_detector.bin.8b06bb6660ce2625.0.zst` / `.1.zst` | 200，4194304 / 1034696 字节 |
+| `data/parts/…`、`data/shards/…` | 404（原站没有这两种布局） |
+
+改法：`fpFetchPart()` 先取 `base + chunks/ + 分片名`，只有 404 才退回 `base + 分片名`
+（方便自建目录把文件平铺）；另外 `fpFetchBin()` 把「200 但 content-type 是 text/html」也当成
+路径不存在 —— 有些 CDN 对不存在的路径返回首页而不是 404。两条路径都没有时，报错里会同时列出
+两个地址，方便对着目录结构排查。
+
+| 场景 | `_probe/test_fp_lib_paths.py` 模拟 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| A 正常 | 分片在 `chunks/` | 加载成功，且不回退 | `样本库 79 个模型 · 构建于 2026-12-01`，只命中 `chunks/` 四条 |
+| B 自建 | 分片平铺在根目录 | `chunks/` 404 后回退成功 | 同上；命中序列 `chunks/…` → 根目录 `…` |
+| C CDN 兜底 | `chunks/` 一律 200 + HTML | 不把 HTML 当文件，回退成功 | 同上 |
+| D 都缺失 | 两处都 404 | 报错并列出两个路径 | `…/data/chunks/…zst；也不在：…/data/…zst` |
+| 真实跨域 | `_probe/test_lib_cors_live.py`（第三方 origin） | `chunks/` 可取、旧路径 404 | 200 / 772232B、200 / 4194304B、200 / 1034696B；旧路径 404 |
+
+真实站点验证：`_probe/test_fp_ikale.py` 的分片路由已改成严格模式（根目录分片一律 404），
+端到端仍为 `state=完成`、`3 / 3`、`top1=deepseek-v4.1-flash 100.0%`、`errs=[]`；
+`test_fp_boxes.py`（三格 + 单格重试）同样通过。
+
+回归：`test_mock.py`（14 卡 14 按钮、`A_left_of_copy=true`、`errs=[]`）、
+`test_site_guard.py`（A 13/13、B/C/D 0 按钮 0 UI）、`test_endpoint.py`、`test_seam_ui.py`、
+`test_concat_ui.py`、`test_leak_ui.py`、`test_overlap_scenarios.py` 全部通过。
+
+`api.203236.xyz`（rc.52，`_probe/test_203236.py`）：20 张卡片 / 20 个按钮，浮层
+列出 `LLMAPI ×0.5`，未登录时 `POST /pg/chat/completions` → `401`，
+面板显示登录提示 —— 修复后不再出现指向 `/api/playground/chat/completions` 的 404。
+
+> `_probe/` 里还有从站点抓的 bundle（约 5.8MB）、rc.52 源码与渲染后的 DOM 快照，
+> 只用于核对 New API 的前后端实现，可随时删除。
+
+### 1.5.0 专项（设置项一行 / 只在广场页 / 浮动窗 / 设置记忆）
+
+`_probe/test_v150.py` 在本地复刻站上一次跑完 18 项检查，全部通过：
+
+| 检查 | 期望 | 实测 |
+| --- | --- | --- |
+| `scope_playground_0` | `/playground` 不注入按钮、不建 UI | 0 按钮，0 个浮层 |
+| `scope_detail_0` | `/pricing/<模型>/` 详情页不注入 | 0 按钮 |
+| `scope_console_0` | `/console/setting` 不注入 | 0 按钮 |
+| `scope_pricing_1` | `/pricing` 列表页正常注入 | 1 个按钮 |
+| `opts_single_row` | 五项设置项同一行、`flex-wrap: nowrap` | y 坐标 399/399/399/399/397（差 2px，含下拉框基线），x 递增 681→1032，未溢出 |
+| `float_mode` | 浮动窗无遮罩、不吃页面点击 | `pointer-events: none`、`background: transparent` |
+| `click_through_page` | 点窗口外页面元素仍然生效 | 背景按钮计数 0→1，`elementFromPoint` 命中 `BUTTON#bg` |
+| `drag_moved` / `drag_saved` | 拖标题栏移动并写入 localStorage | 位置偏移，`nad:win:v1.fp` 有 `left/top` |
+| `resize_grew` / `resize_saved` | 拖右下手柄改变宽高并写入 | 宽高变大，`nad:win:v1.fp` 有 `width/height` |
+| `change_applied` | 改设置项立刻落到 `nad:fp-opts:v1` | `stream=false, parallel=true, effort=high` |
+| `reopen_kept` | 关窗重开沿用上次状态 | 与关窗前一致 |
+| `reload_kept` | 刷新页面后仍然沿用 | 与关窗前一致 |
+| `no_errors` | 无 pageerror | `errs=[]` |
+
+`plazaPaths` 的匹配规则：路径里含 `/pricing` 且其后为空或 `/` 才算广场页，所以
+`/pricing` ✅、`/pricing/DeepSeek-V4.1-Flash/` ❌（详情页）。站点停用后 `sweep()` 会顺手
+`removeInjected()` 并关掉已打开的面板，避免软路由跳走后还留着图标。
+
+检测面板也单独验证了一遍（`_probe/test_v150b.py`，8 项全过）：
+
+| 检查 | 期望 | 实测 |
+| --- | --- | --- |
+| `float_mode` | 面板同样是浮动窗 | `pointer-events: none`、背景 `transparent` |
+| `grip` / `drag_moved` | 有缩放手柄、标题栏可拖动 | 手柄存在；左移 300px、下移 140px |
+| `click_through` | 点面板外的页面元素照样生效 | 背景按钮计数 1 |
+| `saved_kind_detect` | 位置写进 `nad:win:v1.detect` | 有 `left/top/width/height` |
+| `reopen_same_place` | 刷新后重新打开回到原位 | 与关窗前误差 ≤ 2px |
+| `esc_closed` | `Esc` 关掉面板 | 浮层数 0 |
+| `no_errors` | 无 pageerror | `errs=[]` |
+
+两个窗各自记位置（`fp` / `detect` 两个键），互不影响；指纹窗和检测面板可以同时开着，
+所以能看到「面板在右、指纹窗在左」这种叠放。
+
+回归：`test_mock.py`（14 卡 14 按钮、`A_left_of_copy=true`、12 个模型结果、
+`B_toggle` 0→1、`errs=[]`）与 `test_site_guard.py`、`test_endpoint.py`、`test_seam_ui.py`、
+`test_concat_ui.py`、`test_leak_ui.py`、`test_overlap_scenarios.py`、`test_workbench_geometry.py`
+均通过。
+
+### 1.5.1 专项（最小化 / 提示只留统计 / 去掉中间提示块 / 更多推理强度）
+
+`_probe/test_v151.py` 在本地复刻站上跑完，脚本 `@version 1.5.1`：
+
+| 检查 | 期望 | 实测 |
+| --- | --- | --- |
+| `min_btn_before_x` | 标题栏顺序为 标题 → 最小化 → 关闭 | `["nad-title","nad-min","nad-x"]` |
+| `minimized.h` | 点最小化后收成一行小方框 | 高度 640×560 → **283×72**，`data-min="1"`，`position: fixed` |
+| `minimized.body_visible` | 窗口正文/底栏全部收起 | `false`（`.nad-fp-body` 与 `.nad-foot` 都 `display:none`） |
+| `minimized.mini_text` | 小方框里显示进度 | 「待开始 · 已取 0/3」 |
+| `min_done.mini_text` | 取样结束后的进度仍在方框里 | 「完成 · 已取 3/3 · 0.02s」 |
+| `hint_text` | 提示行只有数量 / 时间 / tps | 「已获取 707 个 · 0.02s」 |
+| `hint_has_chatter` | 不再有「每格拿到回复就更新」这类长句 | `false` |
+| `note_present` | 设置项与相似度表之间那块提示已删除 | `false`（`.nad-fp-note` 已从 HTML/CSS 移除） |
+| `opts_single_row` | 五项设置项同一行 | y 差 ≤ 4px（下拉框基线差），`flex-wrap: nowrap` |
+| `effort_options` | 推理强度选项变多 | 默认 / none / minimal / low / medium / high / xhigh / max / ultra 共 9 项 |
+| `detect_open` | 检测面板标题栏同样有最小化 | `["nad-title","nad-min","nad-x"]`，`has_min=true` |
+| `detect_min` | 检测面板也能收成一行 | 214×72，`body_visible=false`，小字「成功 · 2.54s · 3.2 t/s」 |
+| `errs` | 无 pageerror | `[]` |
+
+两点实现细节：
+
+- 最小化用 `data-min="1"` + CSS 收起 `.nad-*-body` / `.nad-foot` / `.nad-chips` / 缩放手柄，
+  再放开内联宽高（内联优先级高于 CSS，不手动改回 `auto` 就缩不成一行）；展开时按
+  `nad:win:v1` 里存的位置复原。
+- tps 低于 200ms 的响应不显示（本地 mock 几十毫秒就会算出几万 t/s，没有参考意义）；
+  指纹窗的提示行在取样过程中每 200ms 刷新一次，数字从「已获取 0 个」开始涨。

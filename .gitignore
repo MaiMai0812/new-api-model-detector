@@ -1,0 +1,13 @@
+# 本地测试夹具（mock 服务器、Playwright 脚本、真站抓下来的 bundle、源码包）
+_probe/
+
+# 临时截图
+mock_*.png
+*_tmp_shot.png
+
+# 系统 / 编辑器
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/
