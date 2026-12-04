@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.2
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
+// @version      1.5.4
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
 // @author       you
 // @match        *://*/*
 // @grant        none
@@ -349,6 +349,22 @@
     return (ms / 1000).toFixed(2) + 's';
   }
 
+  // TPS 的分母：**只算「首字之后 → 输出完毕」**，把等首字的排队时间剔掉
+  // （用户要求：不把等待首字的时间算进 tps）。
+  //   - 流式且有服务端 ttft：分母 = 总耗时 - ttft
+  //   - 非流式一次性返回、或网关把整条流缓冲后一口气吐完（输出窗口≈0）：
+  //     没有「首字时刻」可用，退回整段耗时，否则算出来不是 0 就是几万
+  //   - 窗口短于 200ms 时也算不准，调用方据此决定要不要显示
+  function tpsMs(totalMs, ttftMs, streamed) {
+    const total = Number(totalMs);
+    if (!Number.isFinite(total) || total <= 0) return 0;
+    if (streamed === false) return total;
+    const ttft = ttftMs == null ? null : Number(ttftMs);
+    if (ttft == null || !Number.isFinite(ttft) || ttft < 0) return total;
+    const win = Math.max(0, total - ttft);
+    return win >= 200 ? win : total;
+  }
+
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
       { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -463,6 +479,32 @@
     return out;
   }
 
+  // Semi Design 版 new-api 前端（如 new.xinjianya.top/pricing）：卡片是 semi-ui 的
+  // .semi-card，模型名在 h3 上，右上角那排控件里的复制按钮是 size-small +
+  // semi-button-with-icon-only 的描边按钮，里面只有一个 lucide-copy 图标，
+  // **既没有 aria-label 也没有 title**，所以按文案/图标的旧判据全都落空。
+  function semiModelCards() {
+    const out = [];
+    let cards;
+    try {
+      cards = document.querySelectorAll('[class~="semi-card"]');
+    } catch (e) {
+      return out;
+    }
+    for (const c of cards) {
+      if (!c.querySelector) continue;
+      const head = c.querySelector('h3');
+      if (!head) continue;
+      // 顶部那张「全部供应商」封面卡也有标题，但它不是模型（名字过不了 modelNameFromText）
+      const name = modelNameFromText(textOf(head));
+      if (!name) continue;
+      // 必须真有右上角那排控件里的复制按钮，避免给普通 semi 卡片乱插
+      if (!c.querySelector('svg.lucide-copy, svg[class*="copy"], .semi-button-with-icon-only')) continue;
+      out.push(c);
+    }
+    return out;
+  }
+
   function hasCandidateCards() {
     if (copyishButtons().length) return true;
     // 老版 UI：复制按钮没有文案，只有 copy 图标 —— 这时要求卡片标题长得像模型名
@@ -474,6 +516,8 @@
       if (!head) continue;
       if (modelNameFromText((head.getAttribute('title') || '').trim() || textOf(head))) return true;
     }
+    // Semi Design 卡片
+    if (semiModelCards().length) return true;
     return false;
   }
 
@@ -1812,6 +1856,9 @@
         state: 'empty', text: '', draft: '', err: '', note: '', finish: '',
         nums: null, need: 0, accepted: false, elapsedMs: null, expected: 0,
         words: 0, samples: 0,
+        // 计时：startedAt 发请求时刻、firstAt 首个正文增量、endedAt 收到结束、
+        // ttftMs 服务端首字延迟（流式才有）、streamed 是否流式
+        startedAt: 0, firstAt: 0, endedAt: 0, ttftMs: null, streamed: null,
       })),
       opts: { stream: true, parallel: false, relaxed: true, autoVerify: true, effort: '' },
       boxes: [],
@@ -1866,21 +1913,58 @@
       return cjk + Math.ceil((text.length - cjk) / 4);
     };
 
+    // TPS 的时间基准：**只算「首字之后到输出完毕」这段**，把等首字的排队时间剔掉。
+    // 流式请求用 detect 报回来的 ttft（首个正文增量的到达时刻）当起点；
+    // 非流式一次性返回没有「首字时刻」可言，只能退化成整段耗时，否则分母会是 0。
+    // 有的网关把整条流缓冲后一次性吐完（输出窗口≈0），这种也退回整段耗时，
+    // 否则量不出速率（不是 0 就是几万）。
+    // 取样途中（还没结束）用 rec.firstAt 与「现在」现算，边写边动。
+    const fpOutMs = (rec) => {
+      if (!rec) return 0;
+      if (!rec.endedAt) {
+        if (rec.firstAt) return Math.max(0, now() - rec.firstAt);
+        return 0;
+      }
+      const total = rec.elapsedMs != null
+        ? rec.elapsedMs
+        : Math.max(0, rec.endedAt - (rec.startedAt || rec.endedAt));
+      if (rec.streamed !== false && rec.ttftMs != null) {
+        const win = Math.max(0, total - rec.ttftMs);
+        if (win >= 200) return win;
+      }
+      return total;
+    };
+
+    // 这一格的 t/s 是「首字→结束」算的，还是退回整段耗时算的（提示文字里说明）
+    const fpOutIsFirstToken = (rec) => {
+      if (!rec || !rec.endedAt || rec.streamed === false || rec.ttftMs == null) return false;
+      const total = rec.elapsedMs != null
+        ? rec.elapsedMs
+        : Math.max(0, rec.endedAt - (rec.startedAt || rec.endedAt));
+      return Math.max(0, total - rec.ttftMs) >= 200;
+    };
+
     // 取样进度：已获取数量 / 花费时间 / 速率
     const fpProgress = () => {
       let got = 0;
       let tokens = 0;
       let accepted = 0;
+      let outMs = 0;
+      let streamed = false;
       ctx.samples.forEach((rec) => {
         got += fpParseNumbers(rec.text || rec.draft).length;
-        tokens += fpTokens(rec.text || rec.draft);
+        const t = fpTokens(rec.text || rec.draft);
+        tokens += t;
+        if (t) { outMs += fpOutMs(rec); streamed = true; }
         if (rec.accepted) accepted += 1;
       });
       const elapsed = ctx.running ? (now() - ctx.startedAt) : ctx.spentMs;
       const secs = elapsed > 0 ? elapsed / 1000 : 0;
-      // 太短的耗时算出来的 t/s 没有参考价值（本地 mock 会飙到几万），低于 0.2s 就不显示
-      const tps = secs >= 0.2 && tokens > 0 ? tokens / secs : 0;
-      return { got, tokens, accepted, elapsed, secs, tps };
+      // tps 用「首字→结束」的输出窗口算，不再把等待时间算进分母；
+      // 太短的窗口算出来的 t/s 没有参考价值（本地 mock 会飙到几万），低于 0.2s 就不显示
+      const outSecs = outMs > 0 ? outMs / 1000 : 0;
+      const tps = outSecs >= 0.2 && tokens > 0 ? tokens / outSecs : 0;
+      return { got, tokens, accepted, elapsed, secs, tps, outSecs, streamed };
     };
 
     // 提示区只放统计：已获取 N 个 · 12.3s · 45.6 t/s（出错另说）
@@ -1987,17 +2071,25 @@
           ' 个，至少需要 ' + rec.need + ' 个）' : '';
         b.legend.dataset.st = rec.accepted ? 'ok'
           : (st === 'short' || st === 'rejected') ? 'bad' : '';
-        // 脚下这一行只放这一格自己的耗时与速率
+        // 脚下这一行只放这一格自己的耗时与速率：时间=整段请求耗时，
+        // t/s 只算「首字之后到输出完毕」，等待首字的时间不进分母
         const secs = rec.elapsedMs != null ? rec.elapsedMs / 1000 : 0;
+        const outMs = fpOutMs(rec);
+        const outSecs = outMs / 1000;
         const tok = fpTokens(text);
         const bits = [];
         if (secs > 0) {
           bits.push(fmtSeconds(rec.elapsedMs));
-          if (secs >= 0.2 && tok > 0) bits.push((tok / secs).toFixed(1) + ' t/s');
+          if (outSecs >= 0.2 && tok > 0) bits.push((tok / outSecs).toFixed(1) + ' t/s');
         }
         if (rec.note) bits.push(rec.note);
         b.stat.textContent = bits.length ? bits.join(' · ') : '—';
-        b.stat.title = b.stat.textContent;
+        const ttftMs = rec.ttftMs;
+        b.stat.title = bits.length
+          ? '总耗时 ' + fmtSeconds(rec.elapsedMs) +
+            (ttftMs != null ? '（首字 ' + fmtSeconds(ttftMs) + '，输出 ' + fmtSeconds(outMs) + '）' : '') +
+            (outSecs >= 0.2 && tok > 0 ? ' · t/s 按首字到输出完毕计' : '')
+          : '';
         b.retry.disabled = ctx.running || st === 'requesting' || st === 'streaming';
         b.retry.textContent = (st === 'done' || st === 'capped') ? '重新取样' : '重试';
       });
@@ -2139,6 +2231,11 @@
       rec.accepted = false;
       rec.elapsedMs = null;
       rec.finish = '';
+      rec.startedAt = 0;
+      rec.firstAt = 0;
+      rec.endedAt = 0;
+      rec.ttftMs = null;
+      rec.streamed = null;
       rec.expected = probe.expected_count;
       rec.need = fpMinimumNumbers(probe.expected_count);
       if (!ctx.startedAt) ctx.startedAt = now();
@@ -2151,6 +2248,7 @@
         ? () => fpParseNumbers(acc).length >= probe.expected_count
         : null;
       try {
+        rec.startedAt = now();
         const res = await detect({
           model: modelName,
           group: groupName,
@@ -2164,16 +2262,22 @@
         }, {
           onDelta: (type, s) => {
             if (type !== 'content') return;
+            // 首个正文增量 = 首字时刻，TPS 的分母从这里开始算
+            if (!rec.firstAt) rec.firstAt = now();
             acc += s;
             rec.draft = acc;
             const t = now();
             if (t - lastPaint > 150) { lastPaint = t; paintDraft(i); }
           },
         });
+        rec.endedAt = now();
         const text = String(res.content || '');
         rec.text = text;
         rec.draft = '';
         rec.elapsedMs = res.elapsed;
+        rec.ttftMs = res.ttft == null ? null : Number(res.ttft);
+        rec.streamed = !!res.streamed;
+        if (rec.ttftMs != null && rec.startedAt) rec.firstAt = rec.startedAt + rec.ttftMs;
         rec.finish = res.finish || '';
         let nums = fpParseNumbers(text);
         if (ctx.opts.relaxed && nums.length > probe.expected_count) {
@@ -2206,6 +2310,7 @@
           rec.note = '';
         }
       } finally {
+        if (!rec.endedAt) rec.endedAt = now();
         if (ctx.ctrls[i] === ctrl) ctx.ctrls[i] = null;
         ctx.spentMs = ctx.startedAt ? (now() - ctx.startedAt) : 0;
       }
@@ -2231,6 +2336,7 @@
         s.state = 'empty';
         s.text = ''; s.draft = ''; s.err = ''; s.note = ''; s.finish = '';
         s.nums = null; s.accepted = false; s.elapsedMs = null;
+        s.startedAt = 0; s.firstAt = 0; s.endedAt = 0;
         s.expected = ctx.probes[i].expected_count;
         s.need = fpMinimumNumbers(s.expected);
       });
@@ -2298,7 +2404,12 @@
   }
 
   const SVG_ATTRS = 'xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
-  const ICON_DETECT = '<svg ' + SVG_ATTRS + ' class="size-3.5" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>';
+  // 十字准星（lucide crosshair）。早先用的是波形图标，但在 Semi 皮肤里站点自己
+  // 就在「空闲 / 活跃」旁边画一条波形（延迟迷你图），两者长得几乎一样，
+  // 用户分不清哪个是脚本加的 —— 换成准星，一眼能认出是「检测」。
+  const ICON_DETECT = '<svg ' + SVG_ATTRS + ' class="size-3.5" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="9"/><path d="M22 12h-4"/><path d="M6 12H2"/>' +
+    '<path d="M12 6V2"/><path d="M12 22v-4"/></svg>';
 
   const ui = { host: null, layer: null, pop: null, overlay: null, toastEl: null, toastTimer: 0, popCtx: null, active: null };
 
@@ -2699,6 +2810,7 @@
             '<span class="nad-chip">分组 <b>' + esc(groupName) + '</b></span>' +
             '<span class="nad-chip nad-state" data-tone="run">检测中…</span>' +
             '<span class="nad-chip nad-time">0.00s</span>' +
+            '<span class="nad-chip nad-tps" style="display:none"></span>' +
             '<span class="nad-chip nad-ttft" style="display:none"></span>' +
             '<span class="nad-chip nad-mode" style="display:none">非流式</span>' +
           '</div>' +
@@ -2742,6 +2854,7 @@
     const el = {
       state: overlay.querySelector('.nad-state'),
       time: overlay.querySelector('.nad-time'),
+      tps: overlay.querySelector('.nad-tps'),
       ttft: overlay.querySelector('.nad-ttft'),
       mode: overlay.querySelector('.nad-mode'),
       reasonWrap: overlay.querySelector('.nad-wrap-reason'),
@@ -2767,7 +2880,7 @@
 
     const ctx = {
       modelName, groupName, ctrl: null, running: false, text: '', reasoning: '',
-      started: 0, ticker: 0, raw: '', hintAction: null,
+      started: 0, firstAt: 0, outTokens: 0, ticker: 0, raw: '', hintAction: null,
     };
     ui.active = ctx;
 
@@ -2778,7 +2891,11 @@
       const bits = ['<b>' + esc(el.state.textContent || '') + '</b>'];
       if (secs > 0) bits.push(fmtSeconds(secs * 1000));
       const outTokens = ctx.outTokens;
-      if (outTokens && secs >= 0.2) bits.push((outTokens / secs).toFixed(1) + ' t/s');
+      // tps 的分母同样只算首字之后的输出窗口
+      if (outTokens && ctx.firstAt) {
+        const outSecs = (now() - ctx.firstAt) / 1000;
+        if (outSecs >= 0.2) bits.push((outTokens / outSecs).toFixed(1) + ' t/s');
+      }
       el.mini.innerHTML = bits.join(' · ');
     };
     const dlg = overlay.querySelector('.nad-dialog');
@@ -2859,6 +2976,9 @@
       el.hintBtn.disabled = false;
       ctx.hintAction = null;
       el.meta.textContent = '';
+      el.tps.style.display = 'none';
+      el.tps.textContent = '';
+      el.tps.title = '';
       el.ttft.style.display = 'none';
       el.ttft.textContent = '';
       el.mode.style.display = 'none';
@@ -2868,6 +2988,8 @@
       el.copy.disabled = true;
       setState('检测中…', 'run');
       ctx.started = now();
+      ctx.firstAt = 0;
+      ctx.outTokens = 0;
       stopTicker();
       ctx.ticker = setInterval(() => {
         el.time.textContent = fmtSeconds(now() - ctx.started);
@@ -2893,6 +3015,13 @@
             const s = ctx.text + ctx.reasoning;
             const cjk = (s.match(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
             ctx.outTokens = cjk + Math.ceil((s.length - cjk) / 4);
+            // tps 的时间基准和「指纹检测」页一致：从首字算到此刻，不含排队等首字的时间
+            if (!ctx.firstAt) ctx.firstAt = now();
+            const outMs = now() - ctx.firstAt;
+            if (ctx.outTokens > 0 && outMs >= 200) {
+              el.tps.style.display = '';
+              el.tps.innerHTML = 'TPS <b>~' + (ctx.outTokens / (outMs / 1000)).toFixed(1) + ' t/s</b>';
+            }
             el.body.scrollTop = el.body.scrollHeight;
           },
         });
@@ -2917,7 +3046,9 @@
           if (parts.length) bits.push('tokens：' + parts.join(' / '));
         }
         bits.push('总耗时 ' + fmtSeconds(result.elapsed));
-        // TPS：优先用服务端给的输出 token 数，没有就按字数粗估（带 ~ 前缀）
+        // TPS：优先用服务端给的输出 token 数，没有就按字数粗估（带 ~ 前缀）。
+        // 时间分母只取「首字 → 输出完毕」这一段，把等首字的排队时间剔掉
+        // （和指纹检测页 fpOutMs 的口径一致；流式没有 ttft 或窗口太短时退回整段耗时）
         let outTokens = result.usage && result.usage.completion_tokens != null ? Number(result.usage.completion_tokens) : null;
         let approx = false;
         if (outTokens == null) {
@@ -2927,10 +3058,16 @@
           outTokens = cjk + Math.ceil(other / 4);
           approx = outTokens > 0;
         }
-        if (outTokens > 0 && result.elapsed >= 200) {
-          // result.elapsed 是毫秒，TPS 要换算成「每秒」输出 token 数；
+        const outMs = tpsMs(result.elapsed, result.ttft, result.streamed);
+        if (outTokens > 0 && outMs > 0 && outMs >= 200) {
           // 几十毫秒的响应算出来的值没有参考意义，不到 200ms 就不显示
-          bits.push('TPS ' + (approx ? '~' : '') + (outTokens / (result.elapsed / 1000)).toFixed(1) + ' t/s');
+          const tpsText = (approx ? '~' : '') + (outTokens / (outMs / 1000)).toFixed(1) + ' t/s';
+          bits.push('TPS ' + tpsText);
+          el.tps.style.display = '';
+          el.tps.innerHTML = 'TPS <b>' + tpsText + '</b>';
+          el.tps.title = '按「首字之后 → 输出完毕」计时（' + fmtSeconds(outMs) + '）；总耗时含等首字的时间';
+        } else {
+          el.tps.style.display = 'none';
         }
         ctx.outTokens = outTokens || 0;
         el.meta.textContent = bits.join(' · ');
@@ -3143,6 +3280,11 @@
         } else if (w >= 20 && w <= 44) {
           btn.style.width = Math.round(w) + 'px';
           btn.style.height = Math.round(w) + 'px';
+        } else if (h >= 14 || w >= 14) {
+          // 详情页标题旁的复制图标只有 1em（≈16px），照抄会缩成一个点、也不好点，
+          // 给一个 20px 的小圆角方块，和那排图标同一视觉行
+          btn.style.width = '20px';
+          btn.style.height = '20px';
         }
         if (cs.borderRadius && cs.borderRadius !== '0px') btn.style.borderRadius = cs.borderRadius;
         if (cs.color) btn.style.color = cs.color;
@@ -3343,10 +3485,108 @@
   let enabled = false;
   let enabling = null;
 
+  /* ---------------- 模型详情（抽屉 / 详情页）里的注入 ----------------
+   * 点卡片进详情在 Semi Design 站上不是换路由，而是打开一个 Sidesheet（抽屉）：URL 还是
+   * /pricing，列表被 `.semi-sidesheet-mask` 整层盖住。卡片上那个检测图标此刻仍在 DOM 里，
+   * 但中心点命中测试（elementFromPoint）返回的是遮罩——于是「点了没反应」。
+   * 详情页里标题旁本身有个复制图标（`.semi-typography-action-copy`），那里没有任何遮罩，
+   * 所以把检测按钮插到它左边，用户点到的就是真的按钮。
+   */
+  const DETAIL_HOST_SELECTOR = '.semi-sidesheet-title, .semi-sidesheet-header, ' +
+    '.semi-modal-title, .semi-modal-header, [class*="sidesheet"] [class*="title"], ' +
+    '[class*="drawer"] [class*="title"]';
+
+  // 取一个元素的「自己的文字」，把图标 / 按钮 / 链接里的文字剔掉
+  // （SVG 的 <title>OpenAI</title> 会被算进 textContent，不去掉就会和模型名搅在一起）
+  function ownText(el) {
+    if (!el) return '';
+    let c = el;
+    try {
+      c = el.cloneNode(true);
+      const junk = c.querySelectorAll('svg, img, [role="button"], button, a, .semi-icon');
+      for (const x of junk) x.remove();
+    } catch (e) { /* 克隆失败就退回原文本 */ }
+    return (c.textContent || '').trim();
+  }
+
+  function detailModelName(host) {
+    const cands = host.querySelectorAll('[class*="truncate"], p, h1, h2, h3, h4, strong');
+    for (const el of cands) {
+      const n = modelNameFromText(ownText(el));
+      if (n) return n;
+    }
+    return modelNameFromText(ownText(host));
+  }
+
+  // 详情标题行里的复制控件：Semi 是 span.semi-typography-action-copy 包着
+  // span[aria-label="copy"]；别的皮肤可能是 lucide-copy 图标
+  function findDetailCopyAnchor(host) {
+    if (!host || !host.querySelector) return null;
+    const direct = host.querySelector('.semi-typography-action-copy, [aria-label="copy"], ' +
+      '[aria-label="复制"], [aria-label="複製"], [aria-label="Copy"]');
+    if (direct) return direct;
+    const icon = host.querySelector('.semi-icon-copy, svg.lucide-copy, svg[class*="copy"]');
+    if (icon) return icon.closest('button, a, [role="button"], span') || icon;
+    return null;
+  }
+
+  // 同一套标题结构可能同时命中多个选择器（title 在 header 里），只取最内层那个
+  function detailHosts() {
+    const out = [];
+    let raw = [];
+    try { raw = Array.prototype.slice.call(document.querySelectorAll(DETAIL_HOST_SELECTOR)); } catch (e) { return out; }
+    raw = raw.filter((el) => !el.closest || !el.closest('#nad-ui-host'));
+    for (const el of raw) {
+      let inner = false;
+      for (const o of raw) {
+        if (o !== el && el.contains(o)) { inner = true; break; }
+      }
+      if (!inner) out.push(el);
+    }
+    return out;
+  }
+
+  function attachInline(host, anchorEl, modelName) {
+    const btn = makeButton(anchorEl);
+    btn.setAttribute('data-nad-sheet', '1');
+    btn.style.marginLeft = '4px';
+    btn.style.marginRight = '0';
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ui.pop && ui.popCtx && ui.popCtx.anchor === btn) { closePopover(); return; }
+      const card = (host.closest && host.closest('.semi-sidesheet, .semi-modal, [role="dialog"]')) || host;
+      openGroupPopover(btn, modelName, card);
+    }, true);
+    const parent = anchorEl.parentElement;
+    if (parent) {
+      parent.insertBefore(btn, anchorEl);
+    } else {
+      host.appendChild(btn);
+    }
+    log('injected detail', modelName);
+  }
+
+  function injectDetail() {
+    const hosts = detailHosts();
+    for (const host of hosts) {
+      if (host.querySelector('[data-nad-detect]')) continue;
+      let anchor = findDetailCopyAnchor(host);
+      if (!anchor && host.parentElement) anchor = findDetailCopyAnchor(host.parentElement);
+      if (!anchor || !anchor.parentElement) continue;
+      const name = detailModelName(host);
+      if (!name) continue;
+      attachInline(host, anchor, name);
+    }
+  }
+
   // 软路由从广场跳到别的页面时，把已注入的按钮收掉，别留在详情页/设置页上
   function removeInjected() {
     const nodes = document.querySelectorAll('[data-nad-detect]');
     for (const n of nodes) {
+      // 详情抽屉里的按钮不在这里清：抽屉还在开着的时候它得留着，
+      // 抽屉一关整棵子树就没了，按钮自然跟着走
+      if (n.hasAttribute('data-nad-sheet') && n.isConnected) continue;
       const wrap = n.parentElement;
       n.remove();
       // 老版 UI 包了一层 .nad-detect-wrap，顺手清掉空壳
@@ -3359,6 +3599,9 @@
 
   function sweep() {
     if (!enabled) return;
+    // 详情抽屉/详情页的注入和「是不是广场路径」无关：抽屉打开时 URL 还是 /pricing，
+    // 但如果站点把详情做成了独立路由，也得能注入
+    injectDetail();
     if (!onPlazaPath()) {
       removeInjected();
       if (ui.overlay) closePanel();
@@ -3367,6 +3610,8 @@
     }
     const cards = document.querySelectorAll('[data-slot="card"]');
     for (let i = 0; i < cards.length; i++) injectIntoCard(cards[i]);
+    const semi = semiModelCards();
+    for (let i = 0; i < semi.length; i++) injectIntoCard(semi[i]);
     injectGeneric();
   }
 

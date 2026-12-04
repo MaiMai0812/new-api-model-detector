@@ -662,3 +662,114 @@ D 场景发了 `/api/status` 与 `/api/pricing` 各一次，判定失败后不�
   `nad:win:v1` 里存的位置复原。
 - tps 低于 200ms 的响应不显示（本地 mock 几十毫秒就会算出几万 t/s，没有参考意义）；
   指纹窗的提示行在取样过程中每 200ms 刷新一次，数字从「已获取 0 个」开始涨。
+
+### 1.5.3 专项（Semi Design 站点兼容 / tps 改按首字计时）
+
+`_probe/test_v153.py` 用本地 mock 复刻 Semi Design 版模型广场跑完，脚本 `@version 1.5.3`：
+
+| 检查 | 期望 | 实测 |
+| --- | --- | --- |
+| `semi_injected_model1/2` | 两张真模型卡都插上检测按钮 | `true` |
+| `semi_natural_language_skipped` | 顶部「全部供应商」封面卡（无模型名标题）不插 | 卡片名 `全部供应商`，`injected=false` |
+| `injected_total_is_2` | 不重复插、不漏插 | 全页 `[data-nad-detect]` 恰好 2 个 |
+| `detect_left_of_copy` | 检测图标在复制按钮左侧 | 检测 `x=1014,w=26` vs 复制 `x=1050`（1014+26 ≤ 1050） |
+| `detect_same_row` | 与复制按钮同一行同一高度 | 两者都是 `y=36,h=24` |
+| `detect_same_parent_as_copy` | 插进复制按钮所在的 flex 行 | `flex items-center space-x-2 ml-3` |
+| `popover_groups` | 点开能列出该模型分组 | `['default ×1','GPT ×0.8']` |
+| `fp_three_boxes` / `panel_ok` / `panel_content` | 面板与指纹窗结构不变 | 三格、状态「成功」、正文正常 |
+| `tps_excludes_wait` | tps 分母不含等首字时间 | `12.6 t/s`（整段口径只有 `5.26 t/s`，约 **2.4×**） |
+| `tps_title_mentions_first_token` | 悬停能看到拆分 | 「总耗时 3.80s（首字 2.21s，输出 1.58s） · t/s 按首字到输出完毕计」 |
+| `no_page_errors` | 无 pageerror | `[]` |
+
+两处改动的要点：
+
+- **Semi Design 皮肤**：这套前端的复制按钮只有 `svg.lucide-copy`，**既没有 `aria-label` 也没有 `title`、没有文字**，
+  所以原来「找带『复制模型名称』文案的按钮」这条路整站失效（`site.why='no-candidate'`，脚本连探测请求都不发）。
+  现在多一条按结构的识别：`[class~="semi-card"]` 卡片里有 `h3` 标题、且标题能过模型名启发式（不是「Getting started」
+  这类自然语言），卡里还有 copy 图标按钮，就认定为模型卡；注入点仍是「复制按钮左边」，只是靠 `svg.lucide-copy`
+  反查那个 `button.semi-button`。顶部那些没有模型名的封面卡天然被排除。
+- **tps 口径**：从「整段耗时」改成「**首字 → 输出完毕**」，即 `tps = tokens / (总耗时 - 首字延迟)`，
+  流式请求的首字时刻由 detect 报回来的 `ttft` 给。取样途中用「现在」当终点，边写边动。
+  两个回退条件：非流式（一次性返回，没有首字时刻）、以及整条流被网关缓冲后一次吐完（输出窗口 ≈ 0，
+  算出来不是 0 就是几万），这两种都退回按整段耗时算。窗口仍要求 ≥ 200ms 才显示 t/s。
+
+表面上的代价是：同样一次回答，换算法后 tps 数字会明显变大（示例里 5.26 → 12.6），这不是网关变快了，
+而是分母去掉了等首字的那段。看 tps 时先确认它是哪个口径。
+
+#### 1.5.3 实站验证（new.xinjianya.top，Semi Design）
+
+线上站点只做了最小化验证，全程共 **3 次页面加载**、**1 次 `/pg` 请求**（点一次「default」分组，故意不重试）：
+
+| 观察点 | 结果 |
+| --- | --- |
+| `.semi-card` 数量 | `21`（1 张顶部「全部供应商」封面卡 + 20 张模型卡） |
+| `.semi-card h3` / 注入的检测按钮 | `20` / `20`，封面卡 `injected=false` |
+| 检测按钮几何 | 24×24，与复制按钮同行（`y` 相同），`x` 刚好在复制按钮左侧（右边界 ≤ 复制左边界） |
+| 所属容器 | `flex items-center space-x-2 ml-3`，与复制按钮同一个父级 |
+| 域名识别 | `localStorage['nad:site:v1']` = `{"new.xinjianya.top":{"ok":true,"why":"status-json"}}` |
+| 分组浮层 | 「选择分组 · gpt-7-astra」「default ×0」 |
+| 面板（未登录） | 状态「失败」，`0.41s`，`[HTTP 401] 无权进行此操作，未登录且未提供 access token` |
+| 本轮脚本自身额外发出的请求 | 只有一次 `/api/status`（识别站点），`/pg` 只有点击后那一次 |
+
+未登录时面板那份 401 是**预期结果**：脚本走的是登录态（`/pg` 认 cookie / JWT），没有登录就没有凭证。
+登录后同一路径会正常返回内容。这也顺带验证了「失败的报错能原样显示出来」这条链路。
+
+![半设计皮肤的注入效果](img/semi-card-row.png)
+
+![选择分组的浮层](img/semi-popover.png)
+
+#### 1.5.4 专项（详情抽屉里的按钮 / 面板 TPS 数据块）
+
+**一、详情抽屉里的检测按钮点了没反应。**
+
+现象：点卡片进详情后，模型名右边有个按钮，点了毫无反应。
+
+根因不是事件没绑上，而是**那个位置根本不是脚本的按钮**。详情是 Semi 的 Sidesheet：URL 仍是 `/pricing`，抽屉盖在列表上面，
+自带 `<div aria-hidden="true" class="semi-sidesheet-mask"></div>` 铺满全屏。列表卡片上的 `[data-nad-detect]` 还在原来的坐标上，
+正好被遮罩盖住。Playwright 复现时报的是
+
+```
+Locator.click: Timeout 30000ms exceeded. ... from <div class="semi-portal">...</div> subtree intercepts pointer events
+```
+
+用 JS 直接 `el.click()` 绕过遮罩，浮层能正常弹出——说明按钮本身是好的，纯粹被挡。用户看到的「名称右边那个按钮」其实是抽屉标题行里
+站点自己的两个图标：OpenAI 图标（`<svg><title>OpenAI</title></svg>`）和复制图标（`span.semi-icon-copy`）。
+
+修法：新增 `DETAIL_HOST_SELECTOR`（`.semi-sidesheet-title` / `.semi-sidesheet-header` / `.semi-modal-title` / `.semi-modal-header` /
+`[class*="sidesheet"] [class*="title"]` / `[class*="drawer"] [class*="title"]`），在容器内部**自己插一个按钮**，挂在标题的层级上，
+遮罩管不到。几个实现细节：
+
+- `ownText(el)`：`cloneNode` 后删掉 `svg, img, [role="button"], button, a, .semi-icon` 再取文本。否则 SVG 里的 `<title>OpenAI</title>`
+  会被当成标题文字，模型名启发式直接判废。
+- `findDetailCopyAnchor(host)`：优先认 `.semi-typography-action-copy`、`[aria-label="copy"]` 等；没有再退到 `.semi-icon-copy` /
+  `svg.lucide-copy` 的 `closest('button, a, [role="button"], span')`。
+- `detailHosts()` 只保留最内层命中节点，避免头/标题两层各插一个。
+- `sweep()` 里 `injectDetail()` **在路径判断之前**跑：详情可能是独立路由（`/pricing/:id`），不能因为「不在广场页」就不注入。
+- `removeInjected()` 对带 `data-nad-sheet` 且仍在文档里的按钮放行，抽屉关掉后整棵子树消失，不需要手动清。
+- `makeButton` 多一档尺寸：宽度 ≥ 14px 时用 20×20。详情页那个复制图标只有 `1em`（≈16px），照抄会把按钮缩成一个点。
+
+实测（`_probe/test_v154_sheet.py`，纯 mock 复刻 mask z-index 1000 + 面板 1001）：抽屉打开后 `detectInTitle=1`，
+检测按钮 rect `(915,30,22,22)`、复制 `(941,30,16,22)`，同行且在复制左侧；真鼠标点 `(926,41)` 后浮层 head 是
+「选择分组 · gpt-7-astra」，`groups=[default ×1]`；抽屉关掉后按钮数回到 2，`errs=[]`。
+
+真机（`_probe/test_real_sheet_fix.py`，只点一次模型名 + 一次标题栏按钮，点完分组就收工、不发 `/pg`）：`detectInTitle=1`，
+检测 `(1021,36,26,26)`、复制 `(1051,41,16,16)`，点 `(1034,49)` 后浮层 head=「选择分组 · gpt-7-astra」、groups=`['default']`。
+
+![详情抽屉标题旁的检测按钮](img/detail-sheet-button.png)
+
+**二、面板「总耗时」右边加 TPS。**
+
+chips 行现在依次是「分组 · 状态 · 总耗时 · **TPS** · 首字延迟」，TPS 紧跟总耗时。口径统一抽成 `tpsMs(totalMs, ttftMs, streamed)`：
+
+- `streamed === false`（非流式）→ 整段耗时；
+- 拿不到 `ttft` → 整段耗时；
+- 否则 `win = total - ttft`，`win >= 200ms` 用 `win`，不足就退回整段耗时。
+
+流式过程中 TPS 用「现在 − 首字时刻」实时跳动；面板最小化成一行时，那一行也带着同一个 TPS。
+
+实测（`_probe/test_v154_tps.py`，mock 造 2.2s 首字 + 每 250ms 一片 ×8）：chips 是
+`分组 default(x=629) / 成功(718) / 4.30s(765) / TPS(815) / 首字 2.21s`，`tpsRightOfTime=true`，
+成功时显示 `TPS ~41.1 t/s`，title 为「按「首字之后 → 输出完毕」计时（2.09s）；总耗时含等首字的时间」；
+切非流式后显示 `TPS 65.5 t/s`、总耗时 `0.92s`。
+
+![总耗时右边的 TPS](img/panel-tps.png)
