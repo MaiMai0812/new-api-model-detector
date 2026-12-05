@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.5
+// @version      1.5.6
 // @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
 // @author       you
 // @match        *://*/*
@@ -877,7 +877,15 @@
     const timer = setTimeout(() => ctrl.abort('timeout'), timeoutMs);
 
     const started = now();
+    // 首字这类时间点必须分开记，否则「面板说 1 秒多出字、输出框里却一个字都没有」：
+    //   ttft         —— 首个 token（推理段也算）到达
+    //   ttftContent  —— 「模型输出」框里第一段正文到达（用户真正看得见的那一下）
+    //   ttftReason   —— 「推理过程」框里第一段推理到达
+    // 开了思考的渠道会先刷一大段 reasoning_content，正文要等好几秒才来；
+    // 只记 ttft 就会把用户眼里「还没输出」的时刻当成首字。
     let ttft = null;
+    let ttftContent = null;
+    let ttftReason = null;
     let usage = null;
     let content = '';
     let reasoning = '';
@@ -912,7 +920,15 @@
       if (!acc) s = s.replace(/^\s+/, '');
       else if (/\s$/.test(acc)) s = s.replace(/^\s+/, '');
       if (!s) return;
-      if (ttft == null) ttft = now() - started;
+      if (ttft == null) {
+        const at = now() - started;
+        ttft = at;
+        if (type === 'reasoning') ttftReason = at; else ttftContent = at;
+      } else if (type === 'reasoning') {
+        if (ttftReason == null) ttftReason = now() - started;
+      } else if (ttftContent == null) {
+        ttftContent = now() - started;
+      }
       if (type === 'reasoning') reasoning += s; else content += s;
       handlers.onDelta(type, s);
     };
@@ -1056,7 +1072,8 @@
         }
         keepRaw(raw);
         return {
-          content, reasoning, usage, ttft, elapsed: now() - started,
+          content, reasoning, usage, ttft, ttftContent, ttftReason,
+          elapsed: now() - started,
           raw: rawParts.join(''), snapshot: snapshotText, streamed: useStream,
           seam: seamSuspect(contentFrames, content), finish: finishReason,
         };
@@ -1136,7 +1153,8 @@
       }
 
       return {
-        content, reasoning, usage, ttft, elapsed: now() - started,
+        content, reasoning, usage, ttft, ttftContent, ttftReason,
+        elapsed: now() - started,
         raw: rawParts.join(''), snapshot: snapshotText, streamed: true,
         seam: seamSuspect(contentFrames, content), finish: finishReason,
       };
@@ -2275,7 +2293,10 @@
         rec.text = text;
         rec.draft = '';
         rec.elapsedMs = res.elapsed;
-        rec.ttftMs = res.ttft == null ? null : Number(res.ttft);
+        // 指纹页的数字来自「正文」，所以首字也认正文的第一段：
+        // 开了思考的渠道会先刷一大段推理，那段时间数字区是空的。
+        rec.ttftMs = res.ttftContent != null ? Number(res.ttftContent)
+          : (res.ttft == null ? null : Number(res.ttft));
         rec.streamed = !!res.streamed;
         if (rec.ttftMs != null && rec.startedAt) rec.firstAt = rec.startedAt + rec.ttftMs;
         rec.finish = res.finish || '';
@@ -2810,6 +2831,7 @@
             '<span class="nad-chip nad-state" data-tone="run">检测中…</span>' +
             '<span class="nad-chip nad-time">0.00s</span>' +
             '<span class="nad-chip nad-tps" style="display:none"></span>' +
+            '<span class="nad-chip nad-ttfr" style="display:none"></span>' +
             '<span class="nad-chip nad-ttft" style="display:none"></span>' +
             '<span class="nad-chip nad-mode" style="display:none">非流式</span>' +
           '</div>' +
@@ -2855,6 +2877,7 @@
       time: overlay.querySelector('.nad-time'),
       tps: overlay.querySelector('.nad-tps'),
       ttft: overlay.querySelector('.nad-ttft'),
+      ttfr: overlay.querySelector('.nad-ttfr'),
       mode: overlay.querySelector('.nad-mode'),
       reasonWrap: overlay.querySelector('.nad-wrap-reason'),
       reasoning: overlay.querySelector('.nad-reasoning'),
@@ -2879,7 +2902,8 @@
 
     const ctx = {
       modelName, groupName, ctrl: null, running: false, text: '', reasoning: '',
-      started: 0, firstAt: 0, outTokens: 0, ticker: 0, raw: '', hintAction: null,
+      started: 0, firstAt: 0, firstContentAt: 0, firstReasonAt: 0,
+      outTokens: 0, ticker: 0, raw: '', hintAction: null,
     };
     ui.active = ctx;
 
@@ -2980,6 +3004,10 @@
       el.tps.title = '';
       el.ttft.style.display = 'none';
       el.ttft.textContent = '';
+      el.ttft.title = '';
+      el.ttfr.style.display = 'none';
+      el.ttfr.textContent = '';
+      el.ttfr.title = '';
       el.mode.style.display = 'none';
       el.again.disabled = true;
       el.nostream.disabled = true;
@@ -2988,6 +3016,8 @@
       setState('检测中…', 'run');
       ctx.started = now();
       ctx.firstAt = 0;
+      ctx.firstContentAt = 0;
+      ctx.firstReasonAt = 0;
       ctx.outTokens = 0;
       stopTicker();
       ctx.ticker = setInterval(() => {
@@ -3001,21 +3031,41 @@
       try {
         const result = await detect({ model: modelName, group: groupName, signal: ctrl.signal, stream: wantStream }, {
           onDelta: (type, chunk) => {
+            const at = now() - ctx.started;
             if (type === 'reasoning') {
               ctx.reasoning += chunk;
               el.reasonWrap.style.display = '';
               el.reasoning.textContent = ctx.reasoning;
+              // 推理先到、正文还没开始时，实时就把「推理」标出来：
+              // 否则用户看着输出框空着，却已经看到时间在跑，会以为脚本算错了
+              if (!ctx.firstReasonAt) {
+                ctx.firstReasonAt = at;
+                el.ttfr.style.display = '';
+                el.ttfr.innerHTML = '推理 <b>' + fmtSeconds(at) + '</b>';
+                el.ttfr.title = '「推理过程」框里已经开始出字，但「模型输出」框还没有正文';
+              }
             } else {
               ctx.text += chunk;
               el.contentWrap.style.display = '';
               el.content.textContent = ctx.text;
+              if (!ctx.firstContentAt) {
+                ctx.firstContentAt = at;
+                el.ttft.style.display = '';
+                el.ttft.innerHTML = '首字 <b>' + fmtSeconds(at) + '</b>';
+                el.ttft.title = '「模型输出」框里第一个字出现的时刻';
+                if (ctx.firstReasonAt) {
+                  el.ttfr.title = '「推理过程」框 ' + fmtSeconds(ctx.firstReasonAt) +
+                    ' 开始出字；「模型输出」框到 ' + fmtSeconds(at) + ' 才有第一个字';
+                }
+              }
             }
             // 流式过程中按字数估 token，最小化那一行的 t/s 才动得起来
             const s = ctx.text + ctx.reasoning;
             const cjk = (s.match(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
             ctx.outTokens = cjk + Math.ceil((s.length - cjk) / 4);
-            // tps 的时间基准和「指纹检测」页一致：从首字算到此刻，不含排队等首字的时间
-            if (!ctx.firstAt) ctx.firstAt = now();
+            // tps 的时间基准：从首个 token 算到此刻，不含排队等首字的时间。
+            // completion_tokens 把推理 token 也算进去了，起点跟着它们走才对得上。
+            if (!ctx.firstAt) ctx.firstAt = at;
             const outMs = now() - ctx.firstAt;
             if (ctx.outTokens > 0 && outMs >= 200) {
               el.tps.style.display = '';
@@ -3026,9 +3076,34 @@
         });
         stopTicker();
         el.time.textContent = fmtSeconds(result.elapsed);
-        if (result.ttft != null) {
+        // 「首字」= 「模型输出」框里真的出现第一个字的那一刻。
+        // 开了思考的渠道会先刷一大段 reasoning_content，那段时间输出框里是空的：
+        // 老代码把「首个 token（含推理）」当成首字显示，用户看到 1 秒多却一个字都没有。
+        // 现在推理段单独用一个「推理」数据块标出，首字只认正文。
+        const ttftAll = result.ttft == null ? null : Number(result.ttft);
+        const ttftContent = result.ttftContent == null ? null : Number(result.ttftContent);
+        const ttftReason = result.ttftReason == null ? null : Number(result.ttftReason);
+        // 完全没有正文（只给了推理，或者正文为空）时才退回首个 token 的时刻
+        const firstVisible = ttftContent != null ? ttftContent : ttftAll;
+        const reasonGap = (ttftReason != null && ttftContent != null)
+          ? ttftContent - ttftReason : 0;
+        if (reasonGap >= 100) {
+          el.ttfr.style.display = '';
+          el.ttfr.innerHTML = '推理 <b>' + fmtSeconds(ttftReason) + '</b>';
+          el.ttfr.title = '「推理过程」框里第一段推理出现在 ' + fmtSeconds(ttftReason) +
+            '；「模型输出」框到 ' + fmtSeconds(ttftContent) + ' 才有第一个字，中间这段不产出正文';
+        }
+        if (firstVisible != null) {
           el.ttft.style.display = '';
-          el.ttft.innerHTML = '首字 <b>' + fmtSeconds(result.ttft) + '</b>';
+          el.ttft.innerHTML = '首字 <b>' + fmtSeconds(firstVisible) + '</b>';
+          const tips = [];
+          if (ttftContent != null) tips.push('「模型输出」框里第一个字：' + fmtSeconds(ttftContent));
+          else tips.push('这次没有正文，「首字」取的是首个 token 的时刻');
+          if (ttftAll != null && ttftContent != null && Math.abs(ttftAll - ttftContent) >= 1) {
+            tips.push('首个 token：' + fmtSeconds(ttftAll) + '（' +
+              (ttftReason != null && ttftAll === ttftReason ? '推理段' : '正文') + '）');
+          }
+          el.ttft.title = tips.join('；');
         }
         el.mode.style.display = result.streamed === false ? '' : 'none';
         setState('成功', 'ok');
@@ -3064,7 +3139,10 @@
           bits.push('TPS ' + tpsText);
           el.tps.style.display = '';
           el.tps.innerHTML = 'TPS <b>' + tpsText + '</b>';
-          el.tps.title = '按「首字之后 → 输出完毕」计时（' + fmtSeconds(outMs) + '）；总耗时含等首字的时间';
+          el.tps.title = '按「首个 token → 输出完毕」计时（' + fmtSeconds(outMs) + '）' +
+            (reasonGap >= 100 ? '，其中前 ' + fmtSeconds(reasonGap) + ' 是推理段' : '') +
+            (result.streamed === false ? '；非流式，分母就是整段耗时' : '') +
+            '；总耗时含等首字的时间';
         } else {
           el.tps.style.display = 'none';
         }

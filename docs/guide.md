@@ -848,3 +848,97 @@ const ICON_DETECT = '<svg ' + SVG_ATTRS + ' class="size-3.5" aria-hidden="true">
 ![详情胶囊、检测图标、复制按钮三颗并排](img/detail-pill-row.png)
 
 ![波形检测按钮紧挨在复制按钮左侧](img/wave-icon-real.png)
+
+#### 1.5.6 专项（「首字」显示 1 秒多，但输出框里一个字都没有）
+
+**一、症状。**
+
+面板头一行写着「首字 1.03s」，可「模型输出」框到好几秒才出现第一个字；TPS 也算得离谱。
+报错、截断、拼接这些都排除了，纯时间口径问题。
+
+**二、用排除法收窄到唯一一条路径。**
+
+先把「能设 `ttft` 却没让输出框出字」的所有可能列出来，一个个排除：
+
+| 候选 | 结论 |
+| --- | --- |
+| `onDelta` 抛异常，`pushDelta` 已记 `ttft` 但渲染中断 | 否，`onDelta` 里只有赋值和 `textContent`，不抛 |
+| 空白片 / 纯换行片 | 否，`pushDelta` 里 `pendWs` 把尾随空白挂起，`if (!s) return` 提前返回，不会记 `ttft` |
+| 只带 `usage` 的空帧 | 否，`choices[0].delta.content` 是空串，同样被 `if (!s) return` 挡掉 |
+| `: ping` 注释帧 | 否，SSE 解析里 `startsWith(':')` 直接跳过 |
+| `think` 标记走 `thinkBuf` | 否，标记本身不进 `pushDelta` |
+| **先发 `delta.reasoning_content`** | **是** |
+
+`detect()` 里那一行是关键：
+
+```js
+if (ttft == null) ttft = now() - started;
+```
+
+它对 `type === 'content'` 和 `type === 'reasoning'` **一视同仁**。而面板把 `reasoning` 渲染到
+「推理过程」框（`.nad-wrap-reason` / `.nad-reasoning`），只有 `content` 才进「模型输出」框（`.nad-content`）。
+所以开了思考的渠道（新 API 里 `reasoning_content` 很常见）先刷一大段推理时：
+输出框必然还是空的 → 面板却已经把这一刻记成「首字」→ 用户看到「首字 1 秒多，输出框没字」。
+
+**三、写一个能复现的用例。**
+
+`_probe/test_v156_ttft.py`：mock 造 5 种「首字之前」的 SSE 形态，页面里用 `requestAnimationFrame`
+轮询记录两个时刻（相对 `t0`）：
+
+- `window.__probe.content` —— 「模型输出」框（`.nad-content`）第一次出现非空文字的 `performance.now()`
+- `window.__probe.reason` —— 「推理过程」框（`.nad-reasoning`）第一次出现非空文字的时刻
+
+再用它们跟面板 chips 上的数字比。5 种形态：
+
+| 形态 | 时序 |
+| --- | --- |
+| `baseline` | 干等 2s，每 250ms 一片正文 |
+| `reason_first` | 1.0s 发两片 `reasoning_content`，3.0s 才发正文 |
+| `empty_frames` | 300ms `: ping`、900ms `role:"assistant"+content:""`、1.5s `content:""`、2.5s 正文 |
+| `ws_only` | 1.2s 发纯空白 `"\n\n"`，3.0s 正文 |
+| `usage_first` | 800ms 只带 `usage` 的空帧，2.8s 正文 |
+
+修之前 `reason_first` 报 **`首字 1.00s`**，而 `__probe.content` 是 **5650ms**、`__probe.reason` 是 **1027ms**
+—— 症状完全对上；另外 4 种本来就自洽，说明问题只在推理段。
+
+**四、五处改动。**
+
+1. `detect()` 把首字拆成三个时间点：`ttft`（首个 token，含推理）、`ttftContent`（正文第一段）、
+   `ttftReason`（推理第一段）。`pushDelta` 里首个 token 按 `type` 分别落点，后续各自补记，两个 `return` 都带上。
+2. 面板 chips 新增 `<span class="nad-chip nad-ttfr">`（放在 `nad-ttft` **之前**，所以顺序是
+   分组 · 状态 · 总耗时 · TPS · 推理 · 首字），`el.ttfr` 引用 + `clearResult` 里连 `title` 一起清空。
+3. 完成时：`firstVisible = ttftContent != null ? ttftContent : ttftAll`，首字只认正文；
+   `reasonGap = ttftContent - ttftReason >= 100ms` 时点亮「推理 X」chip，
+   `title` 说明「推理框先出字、输出框到几秒才有正文」；首字 chip 的 `title` 记「输出框第一个字 / 首个 token 是谁」。
+4. 流式实时也要点亮：推理首次到达 → `ctx.firstReasonAt` + 推理 chip；正文首次到达 → `ctx.firstContentAt` + 首字 chip。
+   否则用户看着输出框空着、时间却在跑，还是会以为算错。
+5. TPS 口径不动（`tpsMs(result.elapsed, result.ttft, result.streamed)`，起点仍是首个 token，
+   因为 `completion_tokens` 把推理 token 也算进去了），只把 `title` 改清楚：
+   「按『首个 token → 输出完毕』计时（X），其中前 Y 是推理段」。
+   指纹页的 `rec.ttftMs` 同步改成优先 `res.ttftContent`，数字区才和耗时对得上。
+
+**五、修后实测（同一用例）。**
+
+| 形态 | 面板「首字」 | 面板「推理」 | 输出框实测 | 推理框实测 |
+| --- | --- | --- | --- | --- |
+| `baseline` | 2.00s | — | 2028ms | — |
+| `reason_first` | **5.61s** | **1.01s** | 5660ms | 1043ms |
+| `empty_frames` | 5.21s | — | 5250ms | — |
+| `ws_only` | 4.20s | — | 4247ms | — |
+| `usage_first` | 3.61s | — | 3653ms | — |
+
+断言（±400ms，芯片是完成时一次写入、`__probe` 是 rAF 轮询，天然差一帧到几帧）：`bad: []` / `RESULT: ok`。
+该用例已加进 `_probe/_regress_all.py`，全量 20 个用例 `FAILED: []`。
+
+修好之后面板长这样（`reason_first` 形态，`_probe/shot_v156_reason.py` 截的）：
+
+![推理段和首字分开计时](img/ttft-reason-chip.png)
+
+![推理区先出字、模型输出框后出字](img/reason-then-content.png)
+
+鼠标悬停在两个标签上分别能看到：
+
+```
+首字   title: 「模型输出」框里第一个字：5.61s；首个 token：1.00s（推理段）
+TPS    title: 按「首个 token → 输出完毕」计时（4.61s），其中前 4.60s 是推理段；总耗时含等首字的时间
+```
