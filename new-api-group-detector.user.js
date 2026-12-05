@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.7
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/弹窗打开时自动隐藏；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @version      1.5.8
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -3586,16 +3586,158 @@
     return br.right > cr.right + 1 || br.left < cr.left - 1 || br.top < cr.top - 1;
   }
 
-  /* 详情抽屉 / 弹窗打开时，卡片上的检测按钮必须让位。
-   * 只靠 z-index 让不开：站点的浮层常常没有 z-index（position:fixed 且 z-index:auto），
-   * 而我们为了让按钮不被卡片上那层铺满的 <a> 叠层盖住，会把按钮的 z-index 抬到 30~60。
-   * 于是「详情」一拉开，卡片按钮反而浮在浮层上面（v1.5.6 在 api.hcnsec.cn 上的实拍）。
-   * 这里改成按结构判断：只要有盖住大半屏的浮层，就把卡片按钮整体藏起来，
-   * 浮层关掉再恢复。判断不依赖浮层的 z-index，也不依赖具体是哪套 UI 库。 */
+  /* 详情抽屉 / 详情页打开时，卡片上的检测按钮必须让位。
+   * 只靠 z-index 让不开：站点的浮层常常是 position:fixed 且 z-index:auto，
+   * 而我们为了让按钮不被卡片上那层铺满的 <a> 叠层盖住，会把按钮的 z-index 抬到 30~60，
+   * 正 z-index 一定画在 z-index:auto 的定位元素之上 —— 详情一拉开，按钮反而浮在详情上面。
+   *
+   * v1.5.7 试过「按类名/角色找弹窗」（.semi-sidesheet / .semi-modal / [role=dialog]…），
+   * 碰上把详情做成整页 fixed 层、类名却和弹窗无关的站点就整个漏判（api.hcnsec.cn 实拍：
+   * 三个检测图标浮在详情的统计卡片上，鼠标移上去还一闪一闪）。
+   *
+   * v1.5.8 改成在**卡片自己的几个空白点**上做命中测试：问浏览器「这个点最上面是谁」。
+   * 只要有一个点量到的是「不属于本卡片、fixed/absolute、盖住 ≥22% 视口、还接事件」
+   * 的元素，就认定这片广场已经被别的界面（详情抽屉 / 详情页）顶掉了，把按钮整体藏起来。
+   * 这个判断与 z-index 无关：按钮压在浮层上面、或按钮被浮层压住，量出来都是同一层。
+   * 判定不看类名、不看 z-index，也不依赖具体是哪套 UI 库。
+   */
   const VEIL_SELECTOR = '[role="dialog"], [role="alertdialog"], .semi-modal, .semi-sidesheet, ' +
     '[class*="modal"], [class*="drawer"], [class*="sidesheet"], [class*="dialog"], ' +
     '[class*="mask"], [class*="overlay"], [class*="popup"]';
 
+  // 按钮所属的那张卡片（注入时打上的 data-nad-card）
+  function buttonCard(btn) {
+    let n = btn.parentElement;
+    let guard = 0;
+    while (n && n !== document.body && guard < 40) {
+      if (n.hasAttribute && n.hasAttribute('data-nad-card')) return n;
+      n = n.parentElement;
+      guard += 1;
+    }
+    return btn.__nadCard || null;
+  }
+
+  // 从「命中点上的元素」往上走，找出那一层「和卡片并列、把卡片盖住」的容器。
+  // 走到某个节点的父节点开始包含卡片时，这个节点就是独立的覆盖层：
+  //   · 详情页把列表顶掉时 → 详情根容器（哪怕自己是 static、挂在 fixed 外壳里）
+  //   · 只是卡片旁边的一根空白过道 → 命中的是网格容器本身（它包含卡片，会被排除）
+  function coverLayer(hit, card) {
+    let n = hit;
+    let best = null;
+    let guard = 0;
+    while (n && n !== document.body && n !== document.documentElement && guard < 40) {
+      const p = n.parentElement;
+      if (!p) break;
+      if (card && p.contains(card)) return n;
+      best = n;
+      n = p;
+      guard += 1;
+    }
+    return best;
+  }
+
+  // 这一层像不像「盖在广场上面的另一层界面」。hit 是命中点上真正的元素：
+  // 有的浮层外壳是 pointer-events:none、只有内层接事件，所以可交互性以 hit 为准。
+  function isVeilCandidate(el, card, vArea, hit) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el === document.body || el === document.documentElement) return false;
+    if (el.id === 'nad-ui-host') return false;
+    try { if (el.closest && el.closest('#nad-ui-host')) return false; } catch (e) { /* ignore */ }
+    // 把卡片包在里面的容器是页面骨架，不是浮层（整个 app 外壳恰好 fixed 的站点靠这条排除）
+    if (card && (el.contains(card) || card.contains(el))) return false;
+    try { if (el.querySelector('[data-nad-card]')) return false; } catch (e) { /* ignore */ }
+    let cs;
+    try { cs = getComputedStyle(el); } catch (e) { return false; }
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (parseFloat(cs.opacity) === 0) return false;
+    // 装饰性铺底 / 光晕不接事件，点不到，也不该让按钮让位
+    if (cs.pointerEvents === 'none') {
+      let hcs = null;
+      try { hcs = hit ? getComputedStyle(hit) : null; } catch (e) { hcs = null; }
+      if (!hcs || hcs.pointerEvents === 'none') return false;
+    }
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    // 必须真的盖住卡片：页脚、侧栏这类「在卡片下面」的东西不算
+    let cr;
+    try { cr = card.getBoundingClientRect(); } catch (e) { cr = null; }
+    if (cr && cr.width && cr.height) {
+      const ox = Math.max(0, Math.min(r.right, cr.right) - Math.max(r.left, cr.left));
+      const oy = Math.max(0, Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top));
+      if (ox * oy < cr.width * cr.height * 0.5) return false;
+    }
+    // 盖住一大片才算「另一层界面」；卡片上那些小气泡（hover 提示）不算
+    if (r.width * r.height < vArea * 0.22) return false;
+    return true;
+  }
+
+  // 卡片里挑几个「不会有按钮」的采样点：卡片中心、中心偏下、左下角
+  function cardProbePoints(card, btn) {
+    const pts = [];
+    let r;
+    try { r = card.getBoundingClientRect(); } catch (e) { return pts; }
+    if (!r.width || !r.height) return pts;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const push = (x, y) => {
+      if (x < 0 || y < 0 || x > vw - 1 || y > vh - 1) return;
+      if (btn) {
+        const br = btn.getBoundingClientRect();
+        // 采样点若正好落在按钮上，量到的永远是按钮自己，换一个
+        if (x >= br.left && x <= br.right && y >= br.top && y <= br.bottom) return;
+      }
+      pts.push([Math.round(x), Math.round(y)]);
+    };
+    // 第一个点是卡片正中：盖住卡片一半以上的浮层必然也盖住它，
+    // 所以中心点干净就说明这张卡没被顶掉，后面几个点不用量了（广场常态下的快路径）
+    push(r.left + r.width / 2, r.top + r.height / 2);
+    push(r.left + r.width / 2, r.top + r.height * 0.72);
+    push(r.left + r.width * 0.25, r.top + r.height - 12);
+    push(r.left + 14, r.top + 14);
+    // 卡片外侧的过道：整页被详情顶掉时这里会量到详情那层
+    push(r.left - 6, r.top + r.height / 2);
+    push(r.left + r.width / 2, r.bottom + 6);
+    return pts;
+  }
+
+  // 这一层是不是「铺满视口」的（详情整页层）。铺满的话，所有卡片按钮的判断都一样，
+  // 一轮里量到一次就够，剩下的直接沿用，省掉几十次 elementFromPoint。
+  function coversViewport(el) {
+    let r;
+    try { r = el.getBoundingClientRect(); } catch (e) { return false; }
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    return r.width * r.height >= vw * vh * 0.85;
+  }
+
+  // 卡片现在是不是被「别人的界面」盖住了。盖住了就返回那层元素，否则 null。
+  function foreignCover(btn) {
+    const card = buttonCard(btn);
+    if (!card) return null;
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const vArea = vw * vh;
+    const pts = cardProbePoints(card, btn);
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i];
+      let top;
+      try { top = document.elementFromPoint(p[0], p[1]); } catch (e) { continue; }
+      if (!top || top.nodeType !== 1) continue;
+      if (top === card || (card.contains && card.contains(top))) {
+        // 中心点都还在自己地盘上，说明没有盖住半张卡的浮层，收工
+        if (i === 0) return null;
+        continue;   // 还是自己的地盘
+      }
+      if (top === btn || (btn.contains && btn.contains(top))) continue;
+      if (top.id === 'nad-ui-host' || (top.closest && top.closest('#nad-ui-host'))) continue;
+      const layer = coverLayer(top, card);
+      if (!layer) continue;
+      if (isVeilCandidate(layer, card, vArea, top)) return layer;
+    }
+    return null;
+  }
+
+  // 兜底：按类名/角色找弹窗（只在卡片本身量不出结果时用）
   function viewportVeil() {
     let list;
     try { list = document.querySelectorAll(VEIL_SELECTOR); } catch (e) { return null; }
@@ -3643,33 +3785,69 @@
 
   let veilApplied = -1;
   let veilCheckedAt = 0;
-  function applyVeil() {
+  /* 每个按钮单独判断「它头顶是不是别人的界面」。
+   * 藏要快、放要稳：一量到被盖住就立刻藏（晚一步用户就看见图标浮在详情上）；
+   * 恢复可见则要连续两次都量到「干净」才放出来 —— 浮层退场动画期间元素栈会抖，
+   * 一次就恢复会让按钮一闪一闪（v1.5.7 的反馈）。 */
+  function applyVeil(force) {
     if (!enabled) {
       veilApplied = -1;
       return;
     }
     const t = Date.now();
-    // sweep 会被 mutation 频繁触发，浮层判断本身要扫不少节点，限到 260ms 一次
-    if (t - veilCheckedAt < 260 && veilApplied !== -1) return;
+    if (!force && t - veilCheckedAt < 120) return;
     veilCheckedAt = t;
-    const on = !!viewportVeil();
-    const want = on ? 1 : 0;
-    if (want === veilApplied) return;
-    veilApplied = want;
     let nodes;
-    try { nodes = document.querySelectorAll('[data-nad-detect]:not([data-nad-sheet])'); } catch (e) { return; }
+    try { nodes = document.querySelectorAll('[data-nad-detect]'); } catch (e) { return; }
+    let hidden = 0;
+    let fallbackVeil;   // 惰性算一次，只在卡片量不出采样点时用
+    let fullVeil = false;   // 本轮已确认「有铺满视口的详情层」
     for (const n of nodes) {
-      if (on) {
-        n.setAttribute('data-nad-veil', '1');
-        n.style.visibility = 'hidden';
-        n.style.pointerEvents = 'none';
-      } else {
-        n.removeAttribute('data-nad-veil');
-        n.style.visibility = '';
-        n.style.pointerEvents = '';
+      if (n.hasAttribute('data-nad-sheet')) continue;
+      // 屏幕外的卡片看不见，不用量；滚动回来时 scheduleSweep 会补上
+      if (!fullVeil) {
+        const c = buttonCard(n);
+        if (c) {
+          let cr;
+          try { cr = c.getBoundingClientRect(); } catch (e) { cr = null; }
+          if (!cr || cr.bottom < -40 || cr.top > window.innerHeight + 40 ||
+              cr.right < -40 || cr.left > window.innerWidth + 40) continue;
+        }
       }
+      let covered = fullVeil;
+      if (!covered) {
+        const layer = foreignCover(n);
+        covered = !!layer;
+        if (layer && coversViewport(layer)) fullVeil = true;
+      }
+      if (!covered && !buttonCard(n)) {
+        if (fallbackVeil === undefined) fallbackVeil = !!viewportVeil();
+        covered = fallbackVeil;
+      }
+      const wasOn = n.hasAttribute('data-nad-veil');
+      if (covered) {
+        n.__nadVeilClear = 0;
+        if (!wasOn) {
+          n.setAttribute('data-nad-veil', '1');
+          n.style.visibility = 'hidden';
+          n.style.pointerEvents = 'none';
+        }
+        hidden += 1;
+        continue;
+      }
+      if (!wasOn) continue;
+      const clear = (n.__nadVeilClear || 0) + 1;
+      n.__nadVeilClear = clear;
+      if (clear < 2) { hidden += 1; continue; }
+      n.__nadVeilClear = 0;
+      n.removeAttribute('data-nad-veil');
+      n.style.visibility = '';
+      n.style.pointerEvents = '';
     }
-    log('veil', on ? 'on' : 'off');
+    if (hidden !== veilApplied) {
+      veilApplied = hidden;
+      log('veil', hidden ? (hidden + ' hidden') : 'off');
+    }
   }
 
   function isOutOfFlow(el) {
@@ -3769,6 +3947,13 @@
     // 浮层开着的时候按钮是藏起来的，量出来的矩形没意义，别去挪它
     if (btn.hasAttribute('data-nad-veil')) return;
     if (n > 6) return;
+    /* 被「别人的界面」（详情抽屉 / 详情页）盖住不是排版问题，挪位置解决不了：
+     * v1.5.7 就是每次 sweep 都判「被盖住」→ 抬 z-index → 120ms 后挪位置 → 再挪……
+     * 按钮在详情上面一跳一跳地闪。这里直接交给 applyVeil 整体藏起来。 */
+    if (foreignCover(btn)) {
+      applyVeil(true);
+      return;
+    }
     const bad = isCovered(btn) || overlapsSibling(btn, card) || outsideCard(btn, card);
     if (!bad) return;
     if (n === 0) {
@@ -4101,6 +4286,10 @@
 
     // 分页 / 虚拟滚动 / 软路由兜底
     setInterval(() => { if (looksLikePricingPage()) sweep(); }, 900);
+
+    // 浮层（详情抽屉 / 独立详情页）出现的瞬间就要把卡片按钮藏掉，
+    // 不能等下一次 mutation 或 900ms 兜底才处理，否则用户会看见图标浮在详情上
+    setInterval(() => { if (enabled) applyVeil(false); }, 260);
     // 未启用时的慢速兜底：万一页面在脚本跑完之后不再有 DOM 变化，也能补上判断
     setInterval(() => { if (!enabled) tick(); }, 2500);
 
