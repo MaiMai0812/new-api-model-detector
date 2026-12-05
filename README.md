@@ -5,7 +5,7 @@
 - 每张模型卡片右上角多一个检测图标：点开列出这个模型的所有**分组**，选一个分组就用当前登录账号往游乐场接口发一句 `hi`，直接看到**输出 / 报错 / 等待时间 / TPS**。
 - 面板里带一个**指纹检测**：取样方式与判定算法原样对齐 [lm.ikale.io](https://lm.ikale.io)，用同一份样本库判断这背后到底是哪个模型。
 
-脚本：`new-api-group-detector.user.js`（v1.5.6）
+脚本：`new-api-group-detector.user.js`（v1.5.7）
 
 ![卡片上的检测按钮](docs/img/card-button.png)
 
@@ -129,6 +129,12 @@
 ---
 
 ## 更新记录
+
+### v1.5.7
+
+- **样本库改走 `GM_xmlhttpRequest` 下载**。有的中转站（例如 `api.tokentoken.bond`）自带一条很严的 CSP：`connect-src 'self' https://www.nodeloc.com`。脚本原来是 `@grant none`、跑在页面上下文里，`fetch('https://lm.ikale.io/…')` 会被浏览器直接拦成 `Failed to fetch`，于是「更新样本库」必然失败。现在优先用油猴的 `GM_xmlhttpRequest`（扩展自己发的请求，不受页面 CSP 与 CORS 约束），拿不到这个接口时才退回 `fetch`；两种都不行时，报错文案会明确写出「被站点 CSP 拦住」而不是含糊的 `Failed to fetch`。
+- **详情抽屉 / 弹窗打开时，卡片上的检测按钮自动隐藏**。之前为了让按钮不被卡片上那层铺满的 `<a>` 叠层盖住，会把它的 `z-index` 抬到 30~60；而站点的抽屉常常是 `position: fixed` 配 `z-index: auto`，正 z-index 的元素正好画在它上面，于是「一点详情，检测按钮就浮在详情上」。现在改成按结构判断浮层（`role=dialog` / `.semi-sidesheet` / 遮罩类名，且必须真的盖在页面上、里面不含模型卡片），有浮层就把卡片按钮整体藏起来，关掉再恢复；`z-index` 的抬升也封了顶。
+- 这两个判断都不依赖站点具体是哪套 UI 库，因此 Semi Design、shadcn、以及自绘的抽屉都能生效。
 
 ### v1.5.6
 

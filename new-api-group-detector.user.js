@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.6
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
+// @version      1.5.7
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/弹窗打开时自动隐藏；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @connect      lm.ikale.io
 // @run-at       document-start
 // @noframes
 // ==/UserScript==
@@ -1614,22 +1616,151 @@
   function fpIdbGet(key) { return fpIdbOp('readonly', (s) => s.get(key)).catch(() => null); }
   function fpIdbSet(key, val) { return fpIdbOp('readwrite', (s) => s.put(val, key)).catch(() => null); }
 
-  async function fpFetchBin(url) {
+  // 有些站点（例如默认模板自带的安全响应头）用 CSP 的 connect-src 只允许请求自己，
+  // 而页面上下文里的 fetch 到 lm.ikale.io 会被浏览器直接拦成
+  // `TypeError: Failed to fetch`。所以样本库优先走油猴的 GM_xmlhttpRequest：
+  // 那个请求是扩展自己发的，既不受页面 CSP 约束、也不受 CORS 限制。
+  // 拿不到 GM 接口（脚本被降级、或被某些管理器裁剪）时，再退回 fetch。
+  let fpGmBroken = false;    // GM 通道试过并失败（多半是扩展不支持），本次会话不再试
+
+  function fpGmXhr() {
+    // 先用 classic 的 GM_xmlhttpRequest（回调风格，各管理器行为最一致）；
+    // 它没有时再退到 GM4 的 GM.xmlHttpRequest（返回 Promise，同样支持回调）。
+    try {
+      if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof window !== 'undefined' && typeof window.GM_xmlhttpRequest === 'function') {
+        return window.GM_xmlhttpRequest;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof GM !== 'undefined' && GM) {
+        if (typeof GM.xmlhttpRequest === 'function') return GM.xmlHttpRequest.bind(GM);
+        if (typeof GM.xmlhttpRequest === 'function') return GM.xmlhttpRequest.bind(GM);
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function fpBinCheck(url, ctype) {
+    // 有些站点/CDN 对不存在的路径返回 200 + 首页 HTML，而不是 404。
+    // 这种要按「该路径没有文件」处理，才能继续去试另一个目录。
+    if (/text\/html/i.test(String(ctype || ''))) {
+      const err = new Error('下载失败（这个地址返回的是网页，不是样本库文件）：' + url);
+      err.httpStatus = 404;
+      throw err;
+    }
+  }
+
+  function fpFetchBinGm(url) {
+    const xhr = fpGmXhr();
+    if (!xhr) {
+      const err = new Error('没有 GM_xmlhttpRequest');
+      err.noGm = true;
+      throw err;
+    }
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (fn, arg) => { if (!done) { done = true; fn(arg); } };
+      let req = null;
+      try {
+        req = xhr({
+          method: 'GET',
+          url,
+          timeout: 45000,
+          responseType: 'arraybuffer',
+          headers: { 'Accept': 'application/octet-stream,*/*' },
+          onload: (res) => {
+            const st = res && typeof res.status === 'number' ? res.status : 0;
+            if (st >= 400) {
+              const err = new Error('下载失败（HTTP ' + st + '）：' + url);
+              err.httpStatus = st;
+              finish(reject, err);
+              return;
+            }
+            if (st === 0) {
+              // 没拿到状态码 = 请求没真正完成（被拦 / 断网），当作网络失败去退回 fetch
+              const err = new Error('GM 请求未完成（无状态码）：' + url);
+              err.network = true;
+              finish(reject, err);
+              return;
+            }
+            try {
+              fpBinCheck(url, res && res.responseHeaders);
+              let body = res.response;
+              if (typeof body === 'string') {
+                // 有的管理器把 arraybuffer 交回来时变成了字符串，逐字节还原
+                const bin = body;
+                const out = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i) & 0xff;
+                body = out.buffer;
+              }
+              if (!body || !body.byteLength) {
+                const err = new Error('下载失败（响应为空）：' + url);
+                err.httpStatus = 404;
+                finish(reject, err);
+                return;
+              }
+              finish(resolve, new Uint8Array(body));
+            } catch (e) { finish(reject, e); }
+          },
+          onerror: (e) => {
+            const err = new Error('GM 下载失败（网络错误）：' + url);
+            err.network = true;
+            err.cause = e;
+            finish(reject, err);
+          },
+          ontimeout: () => {
+            const err = new Error('GM 下载超时：' + url);
+            err.timeout = true;
+            finish(reject, err);
+          },
+        });
+      } catch (e) {
+        const err = new Error('GM 下载异常：' + (e && e.message ? e.message : String(e)));
+        err.network = true;
+        finish(reject, err);
+      }
+      return req;
+    });
+  }
+
+  async function fpFetchBinFetch(url) {
     const res = await fetch(url, { credentials: 'omit' });
     if (!res.ok) {
       const err = new Error('下载失败（HTTP ' + res.status + '）：' + url);
       err.httpStatus = res.status;
       throw err;
     }
-    // 有些站点/CDN 对不存在的路径返回 200 + 首页 HTML，而不是 404。
-    // 这种要按「该路径没有文件」处理，才能继续去试另一个目录。
-    const ctype = String(res.headers.get('content-type') || '');
-    if (/text\/html/i.test(ctype)) {
-      const err = new Error('下载失败（这个地址返回的是网页，不是样本库文件）：' + url);
-      err.httpStatus = 404;
-      throw err;
-    }
+    fpBinCheck(url, res.headers.get('content-type'));
     return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async function fpFetchBin(url) {
+    if (!fpGmBroken && fpGmXhr()) {
+      try {
+        return await fpFetchBinGm(url);
+      } catch (e) {
+        // HTTP 层面的失败（404/500）是真结果，直接往上抛，别再用 fetch 重试一遍
+        if (e && e.httpStatus) throw e;
+        fpGmBroken = true;
+        log('GM 下载通道不可用，退回 fetch', e && e.message);
+      }
+    }
+    try {
+      return await fpFetchBinFetch(url);
+    } catch (e) {
+      // fetch 抛 TypeError 基本都是「请求根本没发出去」：CSP / CORS / 离线
+      if (e && (e.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(String(e.message || '')))) {
+        const err = new Error('下载被浏览器拦住了（站点 CSP 的 connect-src 不允许 ' +
+          'lm.ikale.io，或 GM_xmlhttpRequest 通道不可用）：' + url);
+        err.noGm = !fpGmXhr();
+        err.csp = true;
+        throw err;
+      }
+      throw e;
+    }
   }
 
   // 一个文件可能被切成多个 .zst 分片：按顺序拼起来，再整体解压。
@@ -3455,6 +3586,92 @@
     return br.right > cr.right + 1 || br.left < cr.left - 1 || br.top < cr.top - 1;
   }
 
+  /* 详情抽屉 / 弹窗打开时，卡片上的检测按钮必须让位。
+   * 只靠 z-index 让不开：站点的浮层常常没有 z-index（position:fixed 且 z-index:auto），
+   * 而我们为了让按钮不被卡片上那层铺满的 <a> 叠层盖住，会把按钮的 z-index 抬到 30~60。
+   * 于是「详情」一拉开，卡片按钮反而浮在浮层上面（v1.5.6 在 api.hcnsec.cn 上的实拍）。
+   * 这里改成按结构判断：只要有盖住大半屏的浮层，就把卡片按钮整体藏起来，
+   * 浮层关掉再恢复。判断不依赖浮层的 z-index，也不依赖具体是哪套 UI 库。 */
+  const VEIL_SELECTOR = '[role="dialog"], [role="alertdialog"], .semi-modal, .semi-sidesheet, ' +
+    '[class*="modal"], [class*="drawer"], [class*="sidesheet"], [class*="dialog"], ' +
+    '[class*="mask"], [class*="overlay"], [class*="popup"]';
+
+  function viewportVeil() {
+    let list;
+    try { list = document.querySelectorAll(VEIL_SELECTOR); } catch (e) { return null; }
+    if (!list.length) return null;
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const vArea = vw * vh;
+    let best = null;
+    for (const el of list) {
+      if (!el || el.nodeType !== 1) continue;
+      if (el.closest && (el.closest('#nad-ui-host') || el.closest('[data-nad-detect]'))) continue;
+      let cs;
+      try { cs = getComputedStyle(el); } catch (e) { continue; }
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (parseFloat(cs.opacity) === 0) continue;
+      if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+      // 装饰性的铺底 / 光晕一律不算：它们不接事件，点不到，也不该让按钮让位
+      if (cs.pointerEvents === 'none') continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      // 浮层里不会有模型卡片。装了卡片的容器是「页面骨架」，不是浮层。
+      // （这一条专门用来排除「整个 app 外壳恰好是 fixed 定位」的站点。）
+      try { if (el.querySelector('[data-nad-card]')) continue; } catch (e) { continue; }
+      const cls = String(el.className || '');
+      const role = String(el.getAttribute('role') || '').toLowerCase();
+      let inner = null;
+      try { inner = el.querySelector('[role="dialog"], [role="alertdialog"], .semi-modal, .semi-sidesheet'); } catch (e) { inner = null; }
+      const isDialog = role === 'dialog' || role === 'alertdialog' || !!inner ||
+        /sidesheet|drawer|modal|dialog|mask|backdrop/i.test(cls);
+      const area = r.width * r.height;
+      if (!isDialog && area < vArea * 0.3) continue;
+      // 弹窗至少得占住一个方向的大半，否则就是角落里的气泡提示
+      if (isDialog && r.height < vh * 0.5 && r.width < vw * 0.5) continue;
+      // 中心点必须真的是它自己（或被它包着的东西），证明它确实盖在页面上
+      const px = Math.min(vw - 1, Math.max(0, Math.round(r.left + r.width / 2)));
+      const py = Math.min(vh - 1, Math.max(0, Math.round(r.top + r.height / 2)));
+      let topEl = null;
+      try { topEl = document.elementFromPoint(px, py); } catch (e) { topEl = null; }
+      if (!topEl || !(topEl === el || (el.contains && el.contains(topEl)))) continue;
+      // 抽屉/弹窗优先（它们比全屏遮罩更能说明「现在是弹窗状态」）
+      if (!best || (isDialog && !best.isDialog)) best = { el, isDialog };
+    }
+    return best;
+  }
+
+  let veilApplied = -1;
+  let veilCheckedAt = 0;
+  function applyVeil() {
+    if (!enabled) {
+      veilApplied = -1;
+      return;
+    }
+    const t = Date.now();
+    // sweep 会被 mutation 频繁触发，浮层判断本身要扫不少节点，限到 260ms 一次
+    if (t - veilCheckedAt < 260 && veilApplied !== -1) return;
+    veilCheckedAt = t;
+    const on = !!viewportVeil();
+    const want = on ? 1 : 0;
+    if (want === veilApplied) return;
+    veilApplied = want;
+    let nodes;
+    try { nodes = document.querySelectorAll('[data-nad-detect]:not([data-nad-sheet])'); } catch (e) { return; }
+    for (const n of nodes) {
+      if (on) {
+        n.setAttribute('data-nad-veil', '1');
+        n.style.visibility = 'hidden';
+        n.style.pointerEvents = 'none';
+      } else {
+        n.removeAttribute('data-nad-veil');
+        n.style.visibility = '';
+        n.style.pointerEvents = '';
+      }
+    }
+    log('veil', on ? 'on' : 'off');
+  }
+
   function isOutOfFlow(el) {
     if (!el || !el.isConnected) return false;
     try {
@@ -3526,7 +3743,7 @@
     btn.style.width = size + 'px';
     btn.style.height = size + 'px';
     btn.style.margin = '0';
-    btn.style.zIndex = String(30 + (attempt || 0) * 10);
+    btn.style.zIndex = String(Math.min(60, 30 + (attempt || 0) * 10));
     const spot = findFreeSpot(card, btn, copyBtn, size);
     if (spot) {
       btn.style.left = spot.left + 'px';
@@ -3549,6 +3766,8 @@
   function fixPlacement(card, btn, copyBtn, attempt) {
     const n = attempt || 0;
     if (!btn.isConnected) return;
+    // 浮层开着的时候按钮是藏起来的，量出来的矩形没意义，别去挪它
+    if (btn.hasAttribute('data-nad-veil')) return;
     if (n > 6) return;
     const bad = isCovered(btn) || overlapsSibling(btn, card) || outsideCard(btn, card);
     if (!bad) return;
@@ -3801,6 +4020,7 @@
     // 但如果站点把详情做成了独立路由，也得能注入
     injectDetail();
     if (!onPlazaPath()) {
+      veilApplied = -1;
       removeInjected();
       if (ui.overlay) closePanel();
       fpClose();
@@ -3811,6 +4031,7 @@
     const semi = semiModelCards();
     for (let i = 0; i < semi.length; i++) injectIntoCard(semi[i]);
     injectGeneric();
+    applyVeil();
   }
 
   let sweepScheduled = false;

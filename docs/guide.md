@@ -942,3 +942,125 @@ if (ttft == null) ttft = now() - started;
 首字   title: 「模型输出」框里第一个字：5.61s；首个 token：1.00s（推理段）
 TPS    title: 按「首个 token → 输出完毕」计时（4.61s），其中前 4.60s 是推理段；总耗时含等首字的时间
 ```
+
+### 1.5.7 专项（站点 CSP 挡掉样本库 / 详情抽屉上浮的检测按钮）
+
+这一版修的是两个「只在特定站点才出现」的问题。共同点是：都不是脚本自己的逻辑写错，
+而是脚本「住在页面里」这件事跟站点策略的冲突。
+
+#### 一、样本库更新失败：`Failed to fetch`
+
+**现象。** 在 `https://api.tokentoken.bond/pricing` 点「更新样本库」，弹窗顶部报
+`样本库更新失败：Failed to fetch`，样本库一直是「样本库未加载」，指纹检测也就用不了。
+
+**定位。** 直接读这个站的响应头（`urllib` 拉一次首页就行，不用打浏览器）：
+
+```
+content-security-policy: default-src 'self'; img-src 'self' data: blob:;
+  style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval';
+  font-src 'self' data: https://api.tokentoken.bond;
+  connect-src 'self' https://www.nodeloc.com; frame-src 'self'; ...
+```
+
+`connect-src` 只允许本站和 `www.nodeloc.com`。而脚本当时是 `// @grant none`，
+油猴把整份代码跑在**页面上下文**里，访问 `https://lm.ikale.io/data/manifest.json`
+就等同于页面自己发请求 —— 被 CSP 拦在发出之前，`fetch` 抛出的是
+`TypeError: Failed to fetch`，连状态码都没有。
+
+顺带排除了两个常见误判：
+
+- **不是 CORS。** `lm.ikale.io` 返回 `Access-Control-Allow-Origin: *`、`Content-Type: application/json`，
+  裸 `fetch` 在普通页面上是能过的。
+- **换镜像这条路不通。** 试过 jsDelivr / GitHub raw / gcore 三条镜像路径，
+  `gh/ikale-labs/fingerprint@main/data/manifest.json` 一律 404（仓库不存在），没有可换的源。
+
+**修法。** 换传输通道，不换数据源：给脚本加 `@grant GM_xmlhttpRequest` + `@connect lm.ikale.io`，
+样本库优先用 `GM_xmlhttpRequest` 下载（扩展上下文发的请求，既不受页面 CSP、也不受 CORS 限制），
+拿不到这个接口时才退回 `fetch`。
+
+`fpFetchBin(url)` 现在是三段式：
+
+1. `fpFetchBinGm(url)` —— `GM_xmlhttpRequest`，`responseType: 'arraybuffer'`，45s 超时；
+   只把「HTTP 404/500」当结果往上抛（上层要据此换目录重试），
+   `status === 0`、`onerror`、`ontimeout`、同步抛异常都算「通道不可用」，
+   把 `fpGmBroken` 置上，本次会话不再试它，直接退到 `fetch`。
+2. `fpFetchBinFetch(url)` —— 原来的实现，原封不动（`credentials: 'omit'`、
+   把「200 但返回 HTML」按 404 处理）。
+3. 两条都失败、且异常是 `TypeError` / `Failed to fetch` / `NetworkError` 时，
+   改成一句人话：`下载被浏览器拦住了（站点 CSP 的 connect-src 不允许 lm.ikale.io，或 GM_xmlhttpRequest 通道不可用）`。
+
+有个兼容细节：`GM_xmlhttpRequest` 的探测顺序是 classic → `window.GM_xmlhttpRequest` → `GM.xmlHttpRequest`，
+因为 Tampermonkey / Violentmonkey 对 classic 版本的回调行为最一致；
+另外拿到 `arraybuffer` 时若被某些管理器退化成字符串，会逐字节还原成 `Uint8Array` 再用。
+
+**验证。** `_probe/test_v157_csp.py` 用那个站的真实 CSP 头复刻页面，注入一个等价的
+`GM_xmlhttpRequest`（把请求改道到本地 fixture，真机上由扩展发送，效果一致）：
+
+| 场景 | 结果 |
+| --- | --- |
+| A1 有 GM 通道 | `样本库 79 个模型 · 构建于 2026-12-01`，`st=ok`，命中 4 次（manifest + bank 分片 + detector 两片），`errs=[]` |
+| A2 没有 GM 通道 | `样本库加载失败`，提示行明确写出「被浏览器拦住 / CSP 不允许 lm.ikale.io」 |
+
+#### 二、点开模型详情后，检测按钮浮在详情上面
+
+**现象。** 在 `https://api.hcnsec.cn/pricing` 点卡片进详情（右侧抽屉），卡片上的检测图标
+压在详情面板上面 —— 抽屉是「半透明磨砂 + 浮起」的观感，但按钮清清楚楚浮在上面。
+
+**为什么会这样。** 这是两件事碰在一起：
+
+1. **按钮的 z-index 是被逼高的。** 很多站点的整张卡片上铺了一层 `<a>` 当点击热区，
+   `elementFromPoint` 永远命中那一层。脚本为了让按钮可点，`fixPlacement` 的 0 圈就把
+   `z-index` 抬到 40，之后每让一次位 +10，最高能到 90 以上。
+2. **抽屉常常没有 z-index。** Semi Design 的 `.semi-sidesheet`、以及不少自绘抽屉都是
+   `position: fixed` 配 `z-index: auto`。按 CSS 绘制顺序，**正 z-index 的元素画在
+   `z-index: auto` 的定位元素之上** —— 于是 40 > auto，按钮就浮到抽屉上面了。
+
+所以「把抽屉的 z-index 调高」这类修法在脚本里做不了（那是站点自己的 DOM，改它容易被
+框架重新渲染覆盖），只能让按钮主动让位。
+
+**修法（结构性判断，不看 z-index）。** 新增 `viewportVeil()`：遍历
+`[role="dialog|alertdialog"], .semi-modal, .semi-sidesheet, [class*="modal"|"drawer"|"sidesheet"|"dialog"|"mask"|"overlay"|"popup"]`，
+逐个过五道筛子：
+
+- 可见（`display` / `visibility` / `opacity` 都正常）；
+- `position` 是 `fixed` / `absolute`；
+- `pointer-events` 不是 `none`（装饰性光晕不算）；
+- **里面不含模型卡片**（`el.querySelector('[data-nad-card]')` 为真就跳过）——
+  这条专治「整个 app 外壳恰好是 fixed 定位」的站点；
+- 中心点 `elementFromPoint` 命中的确实是它自己或它的后代（证明它真盖在页面上）；
+- 是弹窗/抽屉（`role` / 类名 / 内嵌 dialog）且一个方向占过半屏，或者面积 ≥ 30% 视口（遮罩）。
+
+命中就用 `applyVeil()` 给所有非详情页的检测按钮打上 `data-nad-veil` 并设
+`visibility: hidden` + `pointer-events: none`，浮层一关立刻恢复。
+`sweep()` 每次都会调它，但内部限流 260ms 一次；`fixPlacement` 开头对带
+`data-nad-veil` 的按钮直接 return（藏起来时量出来的矩形没意义）。
+另外 `placeBeside` 里的 z-index 也封了顶：`Math.min(60, 30 + attempt * 10)`。
+
+**验证（三个用例，都是离线 mock，不碰线上站）。**
+
+`_probe/test_v157_veil.py` —— 卡片 + 右侧抽屉（`fixed`、无 z-index、带遮罩），
+这正是问题站点的形态：
+
+| 场景 | 卡片按钮 | 按钮中心命中自己 |
+| --- | --- | --- |
+| B3 广场页（没开抽屉） | 8 个，全部可见，`z=6` | 8/8 |
+| B1 抽屉打开 | 8 个全部 `data-nad-veil` + `visibility:hidden` | 0/8（点不到就一定点不到抽屉上的东西） |
+| B2 抽屉关闭 | 8 个全部恢复可见 | 8/8 |
+| B2+ 关闭后点第 2 张卡 | 分组弹层正常打开：「选择分组 · claude-sonnet-4.5」，`groups=['default 默认分组×1']` | — |
+
+`_probe/test_v157_shell.py` 防误伤：「整页 app 外壳 `fixed` 包住所有卡片」时按钮必须仍然可见（3/3 可见），
+「详情页标题行」注入的 `data-nad-sheet` 按钮也不能被藏（`veil=false`），角落的小气泡（`height 90px`）不该被当浮层。
+
+#### 三、这一版之后的样子
+
+- 站点有 CSP 挡跨域时：样本库照样能下（走 GM 通道）；实在没有 GM 通道，提示会直接告诉用户原因。
+- 点开详情：卡片上的图标消失，抽屉里标题旁的图标照常可用；关掉详情，卡片上的图标回来。
+- 全量离线回归 23 个用例 `FAILED: []`（新增 `test_v157_csp` / `test_v157_veil` / `test_v157_shell`）。
+
+抽屉打开时，卡片上只剩站点自己的「详情」和 copy，检测图标主动让位：
+
+![抽屉打开时检测按钮隐藏](img/detail-veil-on.png)
+
+关掉抽屉，波形图标立刻回到「详情」和 copy 之间：
+
+![抽屉关闭后检测按钮恢复](img/detail-veil-off.png)
