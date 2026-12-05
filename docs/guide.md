@@ -773,3 +773,78 @@ chips 行现在依次是「分组 · 状态 · 总耗时 · **TPS** · 首字延
 切非流式后显示 `TPS 65.5 t/s`、总耗时 `0.92s`。
 
 ![总耗时右边的 TPS](img/panel-tps.png)
+
+
+#### 1.5.5 专项（按钮压住「详情」胶囊 / 图标换回波形）
+
+**一、检测按钮和卡片右上角的「详情」胶囊重叠。**
+
+用户的卡片右上角是两颗控件：`[详情 ›]` 描边胶囊 + `[复制]` 图标，检测图标正压在「详情」两个字上。
+
+先按老套路在 mock 里复刻三种骨架跑，只有「详情胶囊绝对定位、贴着复制按钮」那一种失败，报「与 ['详情'] 重叠」。
+可把它调到最像真站的样子仍然不复现，于是加日志打印 `fixPlacement` 收到的 `card`，问题当场露出来：
+
+```
+card=flex items-start justify-between gap-2.5 hasPill=false sibs=1
+card=workbench-model-card relative flex flex-col rounded-xl border p-3 hasPill=true sibs=7 cr=[114,135,340,98]
+```
+
+传进来的 `card` 是**卡片头部那一条**（高约 27px、只有 1 个兄弟节点），不是整张卡。两处连锁错误：
+
+1. `siblingControls(card, btn)` 只在这个容器里找「详情」按钮 —— 头部那一条里没有，于是 `cross=false`，
+   永远不进让位分支。
+2. `findFreeSpot` 里，障碍物矩形来自 `getBoundingClientRect()`（**viewport 坐标**，如 `[1085,150,42,40]`），
+   而候选位置 `left/top` 是**相对卡片**的局部坐标。两套坐标混着比，判断全错，即使进了让位分支也挑不出正确位置。
+
+五处修改：
+
+- `betterCardScope(start)`：从传进来的节点往上最多 8 层，命中 `[data-slot="card"]` 或类名
+  `/(^|[\s_-])(model-)?card([\s_-]|$)/i` 就返回；实在没有就取第一个 `width>=160 && height>=80` 的祖先。
+  `injectGeneric` 里在 `attach` 前套一层。
+- `siblingControls`：扫完卡片内部后，再补扫**全文档**，只收 `card.contains(o)` 为假、
+  且与按钮距离 ≤40px 的控件。这样即使卡片范围还是认小了，紧贴着的「详情」也会被算成障碍物。
+- `findFreeSpot`：所有障碍物统一换算成卡片局部坐标（`left: rect.left - cr.left` 等），
+  越界判断 `left < 2 || right > cr.width - 2`，相交判断留 3px 余量；先从复制按钮左侧由近到远扫
+  （`gap = 4, 7, 10 ...`），排不下试右侧 4..44px，再试上下各 3 档。找到就把 `dataset.nadPlaced`
+  记成 `free`，找不到才退回贴复制左侧并记 `corner`。
+- `fixPlacement`：第一次只把 zIndex 抬到 40（应对铺满整张卡片的 `<a>` 叠层），120ms 后重新落位；最多 6 轮。
+- `injectIntoCard` 的早退分支加复查：已注入的卡片每 700ms 便宜地跑一次 `fixPlacement`，
+  因为有的站点是**hover 之后**才把「详情」胶囊渲染出来的，插按钮那一刻它还不存在。
+
+8 种骨架的回归（`_probe/test_v155_overlap.py`，每种 3 张卡）：修之前 v2/v4 共 6 行失败，修完 `bad 0`。
+落位实测 v2 `[343,149,28,28] placed=free gap=42`、v5（负 margin 贴一起）`gap=2`、
+v8（详情 1.2s 后才出现）`gap=8`，全部 `topIsSelf=true`、`crosses=[]`、`leftOfCopy=true`。
+
+真鼠标点击回归（`_probe/test_v155_click.py`，v1/v2/v8 三场景）：
+`page.click('.workbench-model-card [data-nad-detect]')` 成功，浮层 `open=true`、
+head=「选择分组 · gpt-6-luna」、groups=`['default 默认 ×1']`、`errs=[]`
+—— 说明让位之后按钮没被自己的定位逻辑带跑偏。
+
+**二、图标换回波形。**
+
+`ICON_DETECT` 换回 lucide `activity`：
+
+```js
+const ICON_DETECT = '<svg ' + SVG_ATTRS + ' class="size-3.5" aria-hidden="true">' +
+  '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>';
+```
+
+1.5.4 换十字准星的理由是「站点自己也会画延迟迷你图，波形容易混」，实际用下来浅底胶囊旁反而是准星太细看不清。
+
+**三、真站验证（一次页面加载，不发 `/pg`）。**
+
+`_probe/test_v155_real.py` 只打开一次 `/pricing`，不点任何按钮：
+
+| 观察点 | 结果 |
+| --- | --- |
+| `.semi-card` / 注入数 | `21` / `20` |
+| 抽样 6 个按钮 | 全为 24×24，`d="M22 12h-4l-3 9L9 3l-3 9H2"`（波形） |
+| 中心点命中自己 | `true`（6/6） |
+| 与卡片内其它控件相交 | `[]`（6/6） |
+| 与复制按钮关系 | `leftOfCopy=true`，`gapToCopy=10` |
+| `/pg` 请求数 | `0` |
+| 其它请求 | 只有站点自己的 `/api/pricing`、`/api/status`、`/api/perf-metrics/summary` |
+
+![详情胶囊、检测图标、复制按钮三颗并排](img/detail-pill-row.png)
+
+![波形检测按钮紧挨在复制按钮左侧](img/wave-icon-real.png)

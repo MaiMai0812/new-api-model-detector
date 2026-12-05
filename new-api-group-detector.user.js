@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.4
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
+// @version      1.5.5
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）。
 // @author       you
 // @match        *://*/*
 // @grant        none
@@ -2404,12 +2404,11 @@
   }
 
   const SVG_ATTRS = 'xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
-  // 十字准星（lucide crosshair）。早先用的是波形图标，但在 Semi 皮肤里站点自己
-  // 就在「空闲 / 活跃」旁边画一条波形（延迟迷你图），两者长得几乎一样，
-  // 用户分不清哪个是脚本加的 —— 换成准星，一眼能认出是「检测」。
+  // 波形（lucide activity）。1.5.4 曾短暂换成十字准星，因为 Semi 皮肤里站点自己在
+  // 「空闲 / 活跃」旁画延迟迷你图，容易混；但换过去之后很多卡片的右上角是「详情 >」
+  // 那种胶囊按钮，准星画在浅底上太细，用户还是认回波形。恢复成原来的图标。
   const ICON_DETECT = '<svg ' + SVG_ATTRS + ' class="size-3.5" aria-hidden="true">' +
-    '<circle cx="12" cy="12" r="9"/><path d="M22 12h-4"/><path d="M6 12H2"/>' +
-    '<path d="M12 6V2"/><path d="M12 22v-4"/></svg>';
+    '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>';
 
   const ui = { host: null, layer: null, pop: null, overlay: null, toastEl: null, toastTimer: 0, popCtx: null, active: null };
 
@@ -3324,23 +3323,48 @@
     return !(a.right - p <= b.left || a.left + p >= b.right || a.bottom - p <= b.top || a.top + p >= b.bottom);
   }
 
+  // 卡片右上角那排小控件（复制、详情、状态胶囊…）里，参与「别压到别人」判断的元素。
+  // 铺满卡片的整层 <a> 叠层（点卡片进详情的常见写法）不参与，否则按钮会被一路推走。
+  function siblingControls(card, btn) {
+    const out = [];
+    if (!card || !card.querySelectorAll) return out;
+    const br = btn.getBoundingClientRect();
+    const area = (br.width * br.height) || 1;
+    let list;
+    try { list = card.querySelectorAll('button, a[href], [role="button"]'); } catch (e) { return out; }
+    for (const o of list) {
+      if (o === btn || o.hasAttribute('data-nad-detect') || o.contains(btn) || btn.contains(o)) continue;
+      const or = o.getBoundingClientRect();
+      if (!or.width || !or.height) continue;
+      if (or.width * or.height > area * 8) continue;
+      out.push({ el: o, rect: or });
+    }
+    // 卡片范围判断错了（比如只拿到了卡片头部那一条），旁边那排控件就不在里面。
+    // 再补扫一遍按钮周围的一小圈，保证「详情」这类贴角控件一定被算进来。
+    try {
+      const near = document.querySelectorAll('button, a[href], [role="button"]');
+      const pad = 40;
+      for (const o of near) {
+        if (o === btn || o.hasAttribute('data-nad-detect') || o.contains(btn) || btn.contains(o)) continue;
+        if (card.contains && card.contains(o)) continue;
+        const or = o.getBoundingClientRect();
+        if (!or.width || !or.height || or.width * or.height > area * 8) continue;
+        if (or.right < br.left - pad || or.left > br.right + pad ||
+            or.bottom < br.top - pad || or.top > br.bottom + pad) continue;
+        out.push({ el: o, rect: or });
+      }
+    } catch (e) { /* ignore */ }
+    return out;
+  }
+
   // 有的站点把「详情」也做成贴在卡片角落的控件，两者矩形会真的交叉。
   // elementFromPoint 只能看出「谁在最上层」，看不出「两块拼在一起像一坨」，
-  // 所以再按矩形相交判一次。只跟同类控件（按钮）比：
-  // 整张卡片上那种铺满的 <a> 叠层（点卡片进详情的常见做法）面积远大于按钮，
-  // 交给 z-index 处理，不参与这里的判断，否则按钮会被一路推走。
+  // 所以再按矩形相交判一次。
   function overlapsSibling(btn, card) {
     const br = btn.getBoundingClientRect();
     if (!br.width || !br.height) return false;
-    const btnArea = br.width * br.height;
-    const others = card.querySelectorAll('button, [role="button"]');
-    for (const o of others) {
-      if (o === btn || o.contains(btn) || btn.contains(o)) continue;
-      if (o.hasAttribute('data-nad-detect')) continue;
-      const or = o.getBoundingClientRect();
-      if (!or.width || !or.height) continue;
-      if (or.width * or.height > btnArea * 5) continue;
-      if (rectsCross(br, or, 2)) return true;
+    for (const s of siblingControls(card, btn)) {
+      if (rectsCross(br, s.rect, 2)) return true;
     }
     return false;
   }
@@ -3361,8 +3385,56 @@
     } catch (e) { return false; }
   }
 
-  // 把检测按钮摆到卡片坐标系里、紧贴 copyBtn 左侧（copyBtn 自己就是个定位元素时用它）
-  function placeBeside(card, btn, copyBtn, gapPx) {
+  // 卡片坐标系里的空位搜索：从复制按钮左侧紧贴着开始往左扫，第一个既不压到
+  // 任何控件、又完整落在卡片里的位置就用它。
+  // 旧版是「被压住就再多让开 6px」，方向固定往左推——碰上左边正好是「详情 >」
+  // 那种胶囊按钮时越让越往里钻，最后叠成一坨（v1.5.4 的实拍就是这样）。
+  function findFreeSpot(card, btn, copyBtn, size) {
+    const cr = card.getBoundingClientRect();
+    const anchor = (copyBtn && copyBtn.isConnected) ? copyBtn : btn;
+    const ar = anchor.getBoundingClientRect();
+    if (!cr.width || !ar.width) return null;
+    // 所有矩形统一换算到「卡片左上角为原点」的坐标系再比较。
+    // 之前把 viewport 坐标的障碍物和卡片局部坐标的候选位混着比，判断全错。
+    const obstacles = siblingControls(card, btn).map((s) => ({
+      left: s.rect.left - cr.left, top: s.rect.top - cr.top,
+      right: s.rect.right - cr.left, bottom: s.rect.bottom - cr.top,
+    }));
+    const pad = 3;
+    const fits = (left, top) => {
+      const right = left + size;
+      const bottom = top + size;
+      if (left < 2 || right > cr.width - 2) return false;
+      if (top < 2 || bottom > cr.height - 2) return false;
+      for (const o of obstacles) {
+        if (!(right + pad <= o.left || left >= o.right + pad ||
+              bottom + pad <= o.top || top >= o.bottom + pad)) return false;
+      }
+      return true;
+    };
+    // 1) 和复制按钮同一行，从它左边紧贴着往左扫
+    const rowTop = Math.round(ar.top - cr.top + (ar.height - size) / 2);
+    const start = Math.round(ar.left - cr.left);
+    for (let gap = 4; gap <= start; gap += 3) {
+      const left = Math.round(start - gap - size);
+      if (left < 2) break;
+      if (fits(left, rowTop)) return { left, top: rowTop };
+    }
+    // 2) 这一行排不下：试复制按钮右侧、以及它上方 / 下方
+    const tries = [];
+    const startRight = Math.round(ar.right - cr.left);
+    for (let gap = 4; gap <= 44; gap += 4) tries.push([startRight + gap, rowTop]);
+    for (let dy = 1; dy <= 3; dy++) {
+      tries.push([start, Math.round(ar.top - cr.top) - size - 4 * dy]);
+      tries.push([start, Math.round(ar.bottom - cr.top) + 4 * dy]);
+    }
+    for (const t of tries) if (fits(t[0], t[1])) return { left: t[0], top: t[1] };
+    return null;
+  }
+
+  // 把检测按钮摆到卡片坐标系里、紧贴 copyBtn 左侧（copyBtn 自己就是定位元素、或
+  // 插进去会压到别的控件时用它）。有能放的空位就放空位，没有才退回「贴着复制左侧」。
+  function placeBeside(card, btn, copyBtn, attempt) {
     const cr = card.getBoundingClientRect();
     const anchor = (copyBtn && copyBtn.isConnected) ? copyBtn : btn;
     const br = anchor.getBoundingClientRect();
@@ -3372,28 +3444,43 @@
       if (ccs.position === 'static') card.style.position = 'relative';
     } catch (e) { /* ignore */ }
     const size = Math.round(btn.getBoundingClientRect().height || 26) || 26;
-    const gap = (gapPx == null) ? 6 : gapPx;
     btn.style.position = 'absolute';
     btn.style.width = size + 'px';
     btn.style.height = size + 'px';
-    btn.style.top = Math.max(1, Math.round(br.top - cr.top + (br.height - size) / 2)) + 'px';
-    btn.style.right = Math.max(1, Math.round(cr.right - br.left + gap)) + 'px';
     btn.style.margin = '0';
-    btn.style.zIndex = String(30);
-    btn.dataset.nadPlaced = 'corner';
+    btn.style.zIndex = String(30 + (attempt || 0) * 10);
+    const spot = findFreeSpot(card, btn, copyBtn, size);
+    if (spot) {
+      btn.style.left = spot.left + 'px';
+      btn.style.top = spot.top + 'px';
+      btn.style.right = 'auto';
+      btn.dataset.nadPlaced = 'free';
+    } else {
+      const gap = 4;
+      btn.style.left = 'auto';
+      btn.style.right = Math.max(1, Math.round(cr.right - br.left + gap)) + 'px';
+      btn.style.top = Math.max(1, Math.round(br.top - cr.top + (br.height - size) / 2)) + 'px';
+      btn.dataset.nadPlaced = 'corner';
+    }
+    btn.__nadCard = card;
+    btn.__nadCopy = copyBtn;
   }
 
-  // 被盖住 / 和旁边的按钮挤在一起时，把检测按钮挪到卡片右上角、紧贴复制按钮左侧，并抬高层级。
-  // 最多尝试 4 次，每次再多让开 6px，避免和悬浮出现的「详情」重叠。
+  // 被盖住 / 和旁边的控件挤在一起时，把检测按钮挪到卡片里最近的空位并抬高层级。
+  // 第 0 圈先只抬 z-index：被卡片上那层铺满的 <a> 叠层盖住时，抬高层就够了，不必挪位置。
   function fixPlacement(card, btn, copyBtn, attempt) {
     const n = attempt || 0;
     if (!btn.isConnected) return;
-    if (n > 4) return;
+    if (n > 6) return;
     const bad = isCovered(btn) || overlapsSibling(btn, card) || outsideCard(btn, card);
     if (!bad) return;
-    placeBeside(card, btn, copyBtn, 6 + n * 6);
-    btn.style.zIndex = String(30 + n * 20);
-    setTimeout(() => fixPlacement(card, btn, copyBtn, n + 1), 140);
+    if (n === 0) {
+      btn.style.zIndex = '40';
+      setTimeout(() => fixPlacement(card, btn, copyBtn, 1), 120);
+      return;
+    }
+    placeBeside(card, btn, copyBtn, n);
+    setTimeout(() => fixPlacement(card, btn, copyBtn, n + 1), 160);
   }
 
   function attach(card, copyBtn, modelName) {
@@ -3415,7 +3502,7 @@
     // 复制按钮自己就是 absolute / fixed 定位时（有的站把它钉在卡片右上角），
     // 插进去的按钮会落在文字流里，离它十万八千里。这种情况直接按卡片坐标摆。
     if (isOutOfFlow(copyBtn)) {
-      placeBeside(card, btn, copyBtn, 6);
+      placeBeside(card, btn, copyBtn, 0);
     }
     // 有站点把「详情」之类的东西叠在同一位置（或用 transform 挤在一起），
     // 插进去之后量一下，确认按钮中心点真的是自己，不是被谁盖着。
@@ -3427,10 +3514,18 @@
 
   function injectIntoCard(card) {
     if (!card || card.nodeType !== 1) return;
-    if (card.querySelector('[data-nad-detect]')) {
+    const existing = card.querySelector('[data-nad-detect]');
+    if (existing) {
       if (!card.hasAttribute('data-nad-card')) {
         card.setAttribute('data-nad-card', '1');
         card.__nadModel = readModelName(card);
+      }
+      // 站点常在 hover / 异步渲染之后才把「详情」胶囊摆到右上角，那时按钮已经插好了。
+      // 所以每次扫到已注入的卡片都便宜地复查一次位置（不重叠时 fixPlacement 立刻 return）。
+      const t = Date.now();
+      if (!existing.__nadChecked || t - existing.__nadChecked > 700) {
+        existing.__nadChecked = t;
+        fixPlacement(card, existing, findCopyButton(card), 0);
       }
       return;
     }
@@ -3442,6 +3537,29 @@
     // 结果普通站点的 shadcn 卡片也被插上检测图标。
     if (!copyBtn) return;
     attach(card, copyBtn, modelName);
+  }
+
+  // 找「整张卡片」作参照框。
+  // 兜底路径是从复制按钮往上找到能读出模型名的那一层，那一层往往只是卡片头部的一条
+  // （几十像素高）。以它作 absolute 定位的参照，坐标体系就跟用户看到的卡片对不上，
+  // 于是「详情」胶囊明明在卡片右上角，脚本量出来却认为那里没有东西 —— 叠加就是这么来的。
+  function betterCardScope(start) {
+    let node = start;
+    let depth = 0;
+    let fallback = null;
+    while (node && node.nodeType === 1 && node !== document.body && depth < 8) {
+      const cls = typeof node.className === 'string' ? node.className : '';
+      if (node.matches && (node.matches('[data-slot="card"]') ||
+          /(^|[\s_-])(model-)?card([\s_-]|$)/i.test(cls))) return node;
+      if (!fallback) {
+        const r = node.getBoundingClientRect();
+        // 没有 card 类名时，找第一个「像一张卡」的祖先：够宽、比一行控件高
+        if (r.width >= 160 && r.height >= 80) fallback = node;
+      }
+      node = node.parentElement;
+      depth += 1;
+    }
+    return fallback || start;
   }
 
   // 老版 UI / 非 shadcn 卡片的兜底：从复制按钮往上找卡片容器
@@ -3477,6 +3595,8 @@
         upDepth += 1;
       }
       if (card.querySelector('[data-nad-detect]')) continue;
+      // 再往上找一层更像「整张卡片」的容器：head 那条太矮，absolute 定位会算错
+      card = betterCardScope(card);
       attach(card, b, readModelName(card) || readModelName(host) || '');
     }
   }
