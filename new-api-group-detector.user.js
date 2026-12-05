@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.8
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @version      1.5.9
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -803,6 +803,21 @@
     return out.filter((x) => x && !/^(分组|group)$/i.test(x));
   }
 
+  // /api/pricing 里按模型名查条目：先精确，再忽略大小写，最后把 . _ - / 之类的
+  // 分隔符全抹掉再比。站点把展示名和 ID 混着用时，这一步能把它们对上。
+  function pricingInfoFor(pricing, name) {
+    if (!pricing || !pricing.map || !name) return null;
+    const direct = pricing.map.get(name);
+    if (direct) return direct;
+    const low = String(name).toLowerCase();
+    for (const [k, v] of pricing.map) if (String(k).toLowerCase() === low) return v;
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const target = norm(name);
+    if (!target) return null;
+    for (const [k, v] of pricing.map) if (norm(k) === target) return v;
+    return null;
+  }
+
   async function groupsForModel(modelName, card) {
     let pricing = null;
     let userGroups = null;
@@ -810,7 +825,7 @@
     try { userGroups = await loadUserGroups(false); } catch (e) { log('groups failed', e); }
 
     const usable = usableGroupNames(pricing, userGroups);
-    const info = pricing ? pricing.map.get(modelName) : null;
+    const info = pricingInfoFor(pricing, modelName);
     const enable = info && Array.isArray(info.enable_groups) ? info.enable_groups.slice() : [];
 
     let listed = [];
@@ -838,6 +853,7 @@
     };
 
     return {
+      matched: !!info,
       listed: orderGroups(listed).map((name) => ({ name, ratio: ratioOf(name), desc: descOf(name), enabled: true })),
       all: orderGroups(allSet).map((name) => ({
         name, ratio: ratioOf(name), desc: descOf(name), enabled: listed.indexOf(name) >= 0,
@@ -2681,6 +2697,14 @@
     let data = { listed: [], all: [] };
     try { data = await groupsForModel(modelName, card); } catch (e) { log('groups error', e); }
     if (ui.pop !== pop) return;
+    // 名字没对上价格表时，别让用户以为是「分组没权限」——直接在标题旁边说清楚
+    if (data && data.matched === false) {
+      const headEl = pop.querySelector('.nad-pop-head');
+      if (headEl) {
+        headEl.insertAdjacentHTML('beforeend',
+          ' <span style="color:#c2410c;font-size:11px;font-weight:600">价格表未收录该模型名</span>');
+      }
+    }
 
     let showAll = false;
     const last = lastGroupOf(modelName);
@@ -3428,20 +3452,84 @@
     const s = String(t || '').trim();
     if (!s || s.length > 80) return '';
     if (!MODELISH.test(s)) return '';
+    // 站点页头有「复制 URL / 复制链接」按钮，旁边的文字就是站点地址；
+    // 那不是模型名，绝不能拿它去查价格表。
+    if (s.indexOf('://') >= 0 || /^www\./i.test(s)) return '';
     if (NAME_BLACKLIST.test(s)) return '';
     if (!/[A-Za-z]/.test(s)) return '';
     return s;
   }
 
+  // 卡片上「模型 ID / Model ID」那一行的标签；以及「分组 / 供应商 / 类型」这类
+  // **不是模型名**的标签（1tim 的卡片会把分组名写成 span[title="Claude"]，
+  // 老代码扫 [title] 时先撞上它，于是把分组名当成了模型名 —— 检测就全打到不存在的模型上）。
+  const ID_LABEL = /^(模型\s*ID|模型\s*标识|Model\s*ID|modelId|model_id)$/i;
+  const NOT_NAME_LABEL = /^(分组|分组名|供应商|供应商组|厂商|类型|端点|渠道|group|groups|vendor|provider|type|endpoint)$/i;
+
+  // el 往上三层内，有没有哪个兄弟节点写着 label（用来识别「分组」这种行）
+  function nearLabel(el, re) {
+    let n = el;
+    for (let d = 0; d < 3 && n && n.parentElement; d += 1) {
+      const p = n.parentElement;
+      let kids;
+      try { kids = p.children; } catch (e) { return false; }
+      for (const s of kids) {
+        if (s === n || (s.contains && s.contains(el))) continue;
+        if (s.children && s.children.length > 3) continue;
+        const t = ownText(s).trim();
+        if (t && t.length <= 12 && re.test(t)) return true;
+      }
+      n = p;
+    }
+    return false;
+  }
+
+  // 「模型 ID」这一行的值：卡片上最可信的模型名来源。
+  // 1tim 这类站把展示名（Claude Opus 5 5）和 ID（claude-opus-5-5）分开放，
+  // /api/pricing 只认 ID，读错名字就会列出一堆「有分组但都不可用」的假分组。
+  function readIdRow(card) {
+    let nodes;
+    try { nodes = card.querySelectorAll('span, dt, th, b, strong, div, p, label'); } catch (e) { return ''; }
+    for (const el of nodes) {
+      if (el.children && el.children.length) continue;   // 只看叶子节点，省掉 cloneNode
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 12 || !ID_LABEL.test(t)) continue;
+      const row = el.parentElement;
+      if (!row) continue;
+      const rest = textOf(row).split(t).join(' ').trim();
+      const m = rest.match(/[A-Za-z0-9][A-Za-z0-9._:\/-]{1,78}/);
+      if (!m) continue;
+      const n = modelNameFromText(m[0]);
+      if (n) return n;
+    }
+    return '';
+  }
+
+  // 复制按钮自己的内文：它复制什么，它就是什么
+  function readCopyText(card) {
+    const btn = findCopyButton(card);
+    if (!btn) return '';
+    return modelNameFromText(textOf(btn));
+  }
+
   function readModelName(card) {
+    // ① 卡片上明确写出的「模型 ID」行
+    const idRow = readIdRow(card);
+    if (idRow) return idRow;
+    // ② 复制按钮内文（有的站把模型 ID 直接印在按钮里）
+    const copied = readCopyText(card);
+    if (copied) return copied;
+    // ③ 标题
     const head = card.querySelector('[data-slot="card-title"], h3, h2, h4');
     if (head) {
       const t = (head.getAttribute('title') || '').trim() || textOf(head);
       const n = modelNameFromText(t);
       if (n) return n;
     }
+    // ④ 带 title 的元素，但跳过「分组 / 供应商 / 类型」那几行
     const titled = card.querySelectorAll('[title]');
     for (const el of titled) {
+      if (nearLabel(el, NOT_NAME_LABEL)) continue;
       const n = modelNameFromText((el.getAttribute('title') || '').trim());
       if (n) return n;
     }
@@ -3628,8 +3716,13 @@
     while (n && n !== document.body && n !== document.documentElement && guard < 40) {
       const p = n.parentElement;
       if (!p) break;
-      if (card && p.contains(card)) return n;
-      best = n;
+      // 只记「有面积」的层：React/Radix 这类 portal 常常在外面套一层
+      // <div style="height:0"> 或者 0x0 的宿主节点（api.tokentoken.bond 的详情遮罩就是这样，
+      // 命中点在上面，父节点却是 0 高），把 0 高的壳当浮层返回，面积判定会直接判死。
+      let r = null;
+      try { r = n.getBoundingClientRect(); } catch (e) { r = null; }
+      if (r && r.width && r.height) best = n;
+      if (card && p.contains(card)) return best || n;
       n = p;
       guard += 1;
     }
@@ -3638,14 +3731,14 @@
 
   // 这一层像不像「盖在广场上面的另一层界面」。hit 是命中点上真正的元素：
   // 有的浮层外壳是 pointer-events:none、只有内层接事件，所以可交互性以 hit 为准。
-  function isVeilCandidate(el, card, vArea, hit) {
+  function isVeilCandidate(el, card, vArea, hit, loose) {
     if (!el || el.nodeType !== 1) return false;
     if (el === document.body || el === document.documentElement) return false;
     if (el.id === 'nad-ui-host') return false;
     try { if (el.closest && el.closest('#nad-ui-host')) return false; } catch (e) { /* ignore */ }
     // 把卡片包在里面的容器是页面骨架，不是浮层（整个 app 外壳恰好 fixed 的站点靠这条排除）
     if (card && (el.contains(card) || card.contains(el))) return false;
-    try { if (el.querySelector('[data-nad-card]')) return false; } catch (e) { /* ignore */ }
+    try { if (el.querySelector('[data-nad-card]:not([data-nad-card-sheet])')) return false; } catch (e) { /* ignore */ }
     let cs;
     try { cs = getComputedStyle(el); } catch (e) { return false; }
     if (cs.display === 'none' || cs.visibility === 'hidden') return false;
@@ -3661,7 +3754,9 @@
     // 必须真的盖住卡片：页脚、侧栏这类「在卡片下面」的东西不算
     let cr;
     try { cr = card.getBoundingClientRect(); } catch (e) { cr = null; }
-    if (cr && cr.width && cr.height) {
+    // loose：这次是量「按钮自己的位置」，半屏抽屉只盖住卡片右上角也算数，
+    // 所以不要求盖住半张卡（面积下限仍在，小气泡/提示框照样被排除）。
+    if (cr && cr.width && cr.height && !loose) {
       const ox = Math.max(0, Math.min(r.right, cr.right) - Math.max(r.left, cr.left));
       const oy = Math.max(0, Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top));
       if (ox * oy < cr.width * cr.height * 0.5) return false;
@@ -3723,16 +3818,32 @@
       let top;
       try { top = document.elementFromPoint(p[0], p[1]); } catch (e) { continue; }
       if (!top || top.nodeType !== 1) continue;
-      if (top === card || (card.contains && card.contains(top))) {
-        // 中心点都还在自己地盘上，说明没有盖住半张卡的浮层，收工
-        if (i === 0) return null;
-        continue;   // 还是自己的地盘
-      }
+      // 卡片上的点命中的是自己：说明这一片没被盖住，接着看下一个点。
+      // （不能就此收工 —— 详情抽屉常常只盖住卡片右上角，而按钮正好在那儿。）
+      if (top === card || (card.contains && card.contains(top))) continue;
       if (top === btn || (btn.contains && btn.contains(top))) continue;
       if (top.id === 'nad-ui-host' || (top.closest && top.closest('#nad-ui-host'))) continue;
       const layer = coverLayer(top, card);
       if (!layer) continue;
       if (isVeilCandidate(layer, card, vArea, top)) return layer;
+    }
+    // 卡片本体没被整片盖住，但按钮自己可能被半屏抽屉压住了：
+    // 量按钮正中心，命中的不是自己（也不是我们自己的弹层）就说明它被挡了。
+    let br;
+    try { br = btn.getBoundingClientRect(); } catch (e) { br = null; }
+    if (br && br.width && br.height) {
+      const bx = Math.round(br.left + br.width / 2);
+      const by = Math.round(br.top + br.height / 2);
+      if (bx >= 0 && by >= 0 && bx < vw && by < vh) {
+        let hit = null;
+        try { hit = document.elementFromPoint(bx, by); } catch (e) { hit = null; }
+        if (hit && hit.nodeType === 1 &&
+            hit !== btn && !(btn.contains && btn.contains(hit)) &&
+            hit.id !== 'nad-ui-host' && !(hit.closest && hit.closest('#nad-ui-host'))) {
+          const layer = coverLayer(hit, card);
+          if (layer && isVeilCandidate(layer, card, vArea, hit, true)) return layer;
+        }
+      }
     }
     return null;
   }
@@ -3760,7 +3871,7 @@
       if (!r.width || !r.height) continue;
       // 浮层里不会有模型卡片。装了卡片的容器是「页面骨架」，不是浮层。
       // （这一条专门用来排除「整个 app 外壳恰好是 fixed 定位」的站点。）
-      try { if (el.querySelector('[data-nad-card]')) continue; } catch (e) { continue; }
+      try { if (el.querySelector('[data-nad-card]:not([data-nad-card-sheet])')) continue; } catch (e) { continue; }
       const cls = String(el.className || '');
       const role = String(el.getAttribute('role') || '').toLowerCase();
       let inner = null;
@@ -3965,7 +4076,33 @@
     setTimeout(() => fixPlacement(card, btn, copyBtn, n + 1), 160);
   }
 
-  function attach(card, copyBtn, modelName) {
+  // 这个元素是不是在「详情浮层」里（整页 fixed 面板 / 对话框）。
+  // 浮层里的复制按钮也该插检测按钮，但插进去的那颗要标成 sheet：它本身就在浮层里，
+  // 不能被 applyVeil 一起藏掉；同时它所在的那个容器会被标成 data-nad-card-sheet，
+  // 这样「浮层里出现了卡片 → 说明这是页面骨架」这条判断不会把真正的详情浮层否掉。
+  function inSheetLayer(el) {
+    let n = el;
+    const vArea = Math.max(1, window.innerWidth) * Math.max(1, window.innerHeight);
+    for (let d = 0; d < 14 && n && n !== document.body; d += 1) {
+      const role = String(n.getAttribute ? (n.getAttribute('role') || '') : '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog') return true;
+      let cs;
+      try { cs = getComputedStyle(n); } catch (e) { break; }
+      if (cs.position === 'fixed') {
+        let r;
+        try { r = n.getBoundingClientRect(); } catch (e) { r = null; }
+        // 只认「portal 挂在 body 上的浮层」：详情抽屉/弹窗几乎都是这样渲染的。
+        // 整个 app 外壳恰好 fixed 的站点不会被误判（那层是 #root 的祖先，不在 body 直属层）。
+        const p = n.parentElement;
+        const portalish = p === document.body || (p && p.parentElement === document.body);
+        if (portalish && r && r.width * r.height >= vArea * 0.25) return true;
+      }
+      n = n.parentElement;
+    }
+    return false;
+  }
+
+  function attach(card, copyBtn, modelName, sheet) {
     const btn = makeButton(copyBtn);
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
@@ -3981,6 +4118,10 @@
     }
     card.setAttribute('data-nad-card', '1');
     card.__nadModel = modelName;
+    if (sheet) {
+      btn.setAttribute('data-nad-sheet', '1');
+      card.setAttribute('data-nad-card-sheet', '1');
+    }
     // 复制按钮自己就是 absolute / fixed 定位时（有的站把它钉在卡片右上角），
     // 插进去的按钮会落在文字流里，离它十万八千里。这种情况直接按卡片坐标摆。
     if (isOutOfFlow(copyBtn)) {
@@ -4018,7 +4159,7 @@
     // 以前这里允许「没有复制按钮但是 [data-slot="card"]」也插一个，
     // 结果普通站点的 shadcn 卡片也被插上检测图标。
     if (!copyBtn) return;
-    attach(card, copyBtn, modelName);
+    attach(card, copyBtn, modelName, inSheetLayer(card));
   }
 
   // 找「整张卡片」作参照框。
@@ -4032,7 +4173,7 @@
     while (node && node.nodeType === 1 && node !== document.body && depth < 8) {
       const cls = typeof node.className === 'string' ? node.className : '';
       if (node.matches && (node.matches('[data-slot="card"]') ||
-          /(^|[\s_-])(model-)?card([\s_-]|$)/i.test(cls))) return node;
+          /(^|[\s_\/-])(model-)?card([\s_\/-]|$)/i.test(cls))) return node;
       if (!fallback) {
         const r = node.getBoundingClientRect();
         // 没有 card 类名时，找第一个「像一张卡」的祖先：够宽、比一行控件高
@@ -4056,6 +4197,8 @@
         (b.getAttribute('data-tip') || '') + ' ' + (b.getAttribute('title') || '');
       const exact = /(^|\s)(复制|複製|copy|複製模型名稱)(\s|$)/i.test(label.trim());
       if (!/复制模型|複製模型|copy model/i.test(label) && !exact) continue;
+      // 「复制 URL / 复制链接 / 复制代码」这类按钮不是模型卡的入口
+      if (/复制\s*(URL|链接|地址|代码)|copy\s*(url|link|code)/i.test(label)) continue;
       let host = b.parentElement;
       let card = null;
       let depth = 0;
@@ -4079,7 +4222,7 @@
       if (card.querySelector('[data-nad-detect]')) continue;
       // 再往上找一层更像「整张卡片」的容器：head 那条太矮，absolute 定位会算错
       card = betterCardScope(card);
-      attach(card, b, readModelName(card) || readModelName(host) || '');
+      attach(card, b, readModelName(card) || readModelName(host) || '', inSheetLayer(card));
     }
   }
 

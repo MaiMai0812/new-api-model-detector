@@ -1132,3 +1132,179 @@ const top = document.elementFromPoint(x, y);
 关掉详情，波形图标回到「详情」和 copy 之间：
 
 ![详情层关闭后按钮恢复](img/detail-layer-off.png)
+
+### 1.5.9 专项（展示名与模型 ID 分开的卡片 / 0 高 portal 外壳）
+
+#### 一、现场
+
+两条反馈都来自真实站点，且症状完全不同：
+
+| 站点 | 症状 | 用户判断 |
+| --- | --- | --- |
+| `https://ai.1tim.com/pricing` | 每张卡点开都列出**全部分组**，随便选一个都提示「模型不可用」 | 「我怀疑测试用的是模型名称而不是模型 ID」 |
+| `https://api.tokentoken.bond/pricing` | 点开详情，检测图标仍然浮在详情上面 | 「v1.5.8 之后还是浮着」 |
+
+两站都只做了最小探测（1tim 一次页面加载；ttb 一次加载 + 一次点「详情」），全程没有发出任何 `/pg/chat/completions` 请求（`pg_calls=[]`）。
+
+#### 二、1tim：不是「名字 vs ID」的取舍问题，而是名字根本没读到
+
+卡片的真实结构（从 DOM 里抄下来的）：
+
+```html
+<div class="group/card model-card">
+  <h3 title="claude-opus-5-5">Claude Opus 5 5</h3>     <!-- 展示名 -->
+  <button aria-label="复制模型名称">claude-opus-5-5</button>   <!-- 内文才是 ID -->
+  <dl>
+    <div><dt>模型 ID</dt><dd><span title="claude-opus-5-5">claude-opus-5-5</span></dd></div>
+    <div><dt>分组</dt><dd><span title="Claude">Claude</span></dd></div>
+    <div><dt>端点</dt><dd><span title="openai">openai</span></dd></div>
+  </dl>
+</div>
+```
+
+`/api/pricing` 的 12 条记录里 `model_name` 全是小写 ID（`gpt-6.1-sol`、`deepseek-flash`、`claude-opus-5-5`…），`enable_groups` 各不相同（GPT / DeepSeek / 生图 / 测试用 / Claude / GLM / Kimi）。
+
+老 `readModelName()` 在 `injectGeneric` 里被这样调用：从复制按钮往上找 host，**第一个能读出名字的祖先**就当卡片。1tim 的复制按钮外面还套了两层 `div`，第一层只有按钮自己、没有标题，于是走兜底：
+
+```js
+// 旧兜底（节选）
+const t = card.querySelector('[title]');   // 撞上「分组」那一行的 <span title="Claude">
+```
+
+结果注入日志是这样的：
+
+```
+[NAD] injected Claude
+[NAD] injected DeepSeek
+[NAD] injected GLM
+[NAD] injected GPT
+[NAD] injected Kimi
+```
+
+`Claude` 这种名字在 `/api/pricing` 里当然查不到 → `groupsForModel()` 走 `else if (usable.length) listed = usable.slice()` → 把**全部可用分组**列出来 → 每个分组都不含这个模型 → 一律「模型不可用」。所以用户的怀疑方向对（名字确实不对），但真凶不是「ID 还是展示名」的选择，而是**读成了分组名**。
+
+#### 三、读名字的新顺序
+
+```js
+function readModelName(card) {
+  const idRow = readIdRow(card);            // ① 「模型 ID / Model ID」那一行的值
+  if (idRow) return idRow;
+  const copyText = readCopyText(card);      // ② 复制按钮的内文（多数站点就是 ID）
+  if (copyText) return copyText;
+  for (const el of card.querySelectorAll('[data-slot="card-title"], h3, h2, h4')) {
+    const t = modelNameFromText(el.getAttribute('title') || '') || modelNameFromText(ownText(el));
+    if (t) return t;                        // ③ 标题的 title 属性，其次标题文本
+  }
+  for (const el of card.querySelectorAll('[title]')) {
+    if (nearLabel(el, NOT_NAME_LABEL)) continue;   // ④ 跳过「分组 / 供应商 / 端点」旁边
+    const t = modelNameFromText(el.getAttribute('title'));
+    if (t) return t;
+  }
+  // ⑤ 等宽字体文本 ⑥ td/strong/b/a
+}
+```
+
+配套的两条守卫：
+
+- `modelNameFromText()` 拒收带 `://` 或以 `www.` 开头的字符串 —— 有的站点页头有「复制 URL」，旁边的文字就是站点地址，被当成模型名会去查一个不存在的模型；
+- `injectGeneric()` 跳过 `复制 URL / 复制链接 / 复制地址 / 复制代码`（中英文都算），页头不再长出检测按钮。
+
+价格表匹配也从「精确查 Map」升级成三级：
+
+```js
+function pricingInfoFor(pricing, name) {
+  const direct = pricing.map.get(name);                       // ① 精确
+  if (direct) return direct;
+  for (const [k, v] of pricing.map) if (k.toLowerCase() === name.toLowerCase()) return v;  // ② 忽略大小写
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');            // ③ 抹掉分隔符
+  for (const [k, v] of pricing.map) if (norm(k) === norm(name)) return v;
+  return null;
+}
+```
+
+`groupsForModel()` 现在返回 `matched: !!info`。查不到时弹层标题后面会跟一行橙字「价格表未收录该模型名」，同时仍然列出全部分组（用户还能手动试），但不再让人以为「这模型真的支持所有分组」。
+
+#### 四、ttb：0 高的 portal 外壳把浮层判死了
+
+ttb 的详情是 portal 到 `body` 的抽屉，结构是：
+
+```html
+<div style="height:0">                                  <!-- ← 0 高外壳 -->
+  <div class="fixed inset-0 z-50 bg-black/10"></div>    <!-- 遮罩 -->
+  <div class="fixed z-50 bg-clip-padding ...">…复制模型名称…</div>   <!-- 抽屉本体 -->
+</div>
+```
+
+v1.5.8 的 `foreignCover()` 在卡片中心点量到的确实是遮罩（`DIV.fixed.inset-0.z-50`），然后 `coverLayer()` 往上找「和卡片并列的那一层」：
+
+```js
+// 旧实现
+while (n && n !== document.body) {
+  const p = n.parentElement;
+  if (card && p.contains(card)) return n;   // 撞到 0 高外壳就返回了
+  n = p;
+}
+```
+
+返回的 0 高外壳 `getBoundingClientRect()` 面积是 0 → `isVeilCandidate()` 里 `if (!r.width || !r.height) return false;` → 判成「不是浮层」→ 20 颗按钮（`z-index:60`）全浮在详情上。实测（`_probe/probe_159_ttb.py`）：
+
+```
+before  total 20  cardsVisible 20  veiled 0
+after   total 21  cardsVisible 20  veiled 0   aboveOverlay 6   ← 还是浮着
+```
+
+修法：
+
+```js
+function coverLayer(hit, card) {
+  let n = hit, best = null;
+  while (n && n !== document.body && n !== document.documentElement) {
+    const p = n.parentElement;
+    if (!p) break;
+    let r = null;
+    try { r = n.getBoundingClientRect(); } catch (e) { r = null; }
+    if (r && r.width && r.height) best = n;      // 只记有面积的层
+    if (card && p.contains(card)) return best || n;
+    n = p;
+  }
+  return best;
+}
+```
+
+修后同一脚本：
+
+```
+after   total 21  cardsVeiled 20  cardsVisible 0   aboveOverlay 0   sheetVisible 1
+```
+
+抽屉里那份「复制模型名称」插出来的按钮打了 `data-nad-sheet`，**不在**隐藏范围内，点开能正常选分组（`选择分组 · apertium-en-ca / trial×0.01`）。
+
+#### 五、半屏抽屉：只藏被压住的那几张
+
+整页抽屉靠「遮罩铺满视口」就能判出来；半屏抽屉（右侧 38vw）不盖住卡片中心，`cardProbePoints` 的采样点可能全落在干净区域。补一条：
+
+```js
+// foreignCover() 末尾：再量按钮自己的中心点
+const br = btn.getBoundingClientRect();
+const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+if (hit && hit !== btn && !btn.contains(hit) && !hit.closest('#nad-ui-host')) {
+  const layer = coverLayer(hit, card);
+  if (layer && isVeilCandidate(layer, card, vArea, hit, /* loose */ true)) return layer;
+}
+```
+
+`loose` 为真时跳过「必须盖住卡片 50%」那条（面积下限 `vArea*0.22` 仍在，hover 气泡照样排除）。同时 `foreignCover` 不再「中心点干净就提前收工」，卡片四个点全量完。
+
+#### 六、验证
+
+| 用例 | 场景 | 结果 |
+| --- | --- | --- |
+| `test_v159_name` N1 | 展示名 `Claude Opus 5 5` + ID `claude-opus-5-5` + 「分组 / Claude」行 | 注入名 = `claude-opus-5-5`，7/7 全对 |
+| 同上 N2 | 每张卡弹层列出的分组 | 只列自己的 `enable_groups`（`Claude×1` / `DeepSeek×0.2` / `GLM×0.6`…） |
+| 同上 N3 | 页头「复制 URL」 | 不注入（卡片数 = 模型数 = 7） |
+| 同上 N4 | 价格表里没有的 `ghost-model-9` | 弹层标题带「价格表未收录该模型名」 |
+| `test_v159_ttb` D1–D4 | 整页抽屉（0 高 portal 外壳） | 开详情 12/12 藏、`aboveOverlay 0`、抽屉内按钮可见可选、关掉 12/12 恢复 |
+| 同上 D5 | 半屏 380px 抽屉、无遮罩 | 只藏被压住的 4 张，其余 8 张可用 |
+| `probe_159_1tim` | `ai.1tim.com/pricing` 单次加载 | 12 张卡名字全为 ID，`pg_calls=[]` |
+| `probe_159_ttb` | `api.tokentoken.bond` 一次加载 + 一次点详情 | `veiled 20 / visible 0 / aboveOverlay 0`，抽屉内按钮可点 |
+| 全量离线回归 | 28 个用例 | `FAILED: []` |
