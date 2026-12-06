@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.10
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @version      1.5.11
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；站点识别失败不会再把整页锁死（45 秒后自动重探），路由名不认但页面上确实是模型卡片时也照常注入，实在认不出会在右下角给一个「启用模型检测」的按钮；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -34,7 +34,9 @@
     rawLimit: 20000,         // 面板里保留的原始响应字符数上限
     onlyNewApi: true,        // 只在识别为 New API 系站点时才注入按钮（关掉=任何站点都注入）
     onlyPlazaPage: true,     // 只在「模型广场」列表页工作，详情页/设置页等不注入
-    plazaPaths: ['/pricing', '/models', '/model-market', '/modelmarket', '/model-list'],
+    plazaPaths: ['/pricing', '/models', '/model-market', '/modelmarket', '/model-list',
+                 '/plaza', '/square', '/store', '/model'],   // 各 fork 的路由名不一样
+    plazaFallback: true,     // 路由名没认出来、但页面上确实是一堆模型卡片时，照样注入
     forceHosts: [],          // 站点识别不准时，把域名写进来强制启用，例如 ['api.example.com']
     siteTtl: 21600000,       // 站点识别结果的缓存时长（毫秒，默认 6 小时）
     fpProbes: 3,             // 指纹检测：采样格数（与原站一致，凑齐 3 条才算概率）
@@ -393,16 +395,38 @@
    *   ③ 兜底：/api/pricing 返回 JSON，含 usable_group / group_ratio，且 data 里是 model_name 列表。
    * 结果按域名缓存，避免每次刷新都探测；负结果缓存短一些，站点改版后也能很快恢复。
    */
-  const SITE_KEY = 'nad:site:v1';
-  const site = { ok: false, checked: false, why: '', probing: null };
+  const SITE_KEY = 'nad:site:v2';          // v1 的负结果一律作废：老版本会把站点锁死 30 分钟
+  const FORCE_KEY = 'nad:force:v1';        // 用户手动「强制启用」过的域名
+  const NEG_TTL = 45 * 1000;               // 负结果只记 45 秒，站点改版/网络抖动后能自己恢复
+  const RETRY_GAP = 15 * 1000;             // 判负之后最少隔这么久再探一次
+  const site = { ok: false, checked: false, why: '', probing: null, nextProbeAt: 0 };
+
+  function forcedHosts() {
+    const out = [];
+    for (const h of (CFG.forceHosts || [])) out.push(String(h || '').trim().toLowerCase());
+    try {
+      const arr = JSON.parse(localStorage.getItem(FORCE_KEY) || '[]');
+      if (Array.isArray(arr)) for (const h of arr) out.push(String(h || '').trim().toLowerCase());
+    } catch (e) { /* ignore */ }
+    return out;
+  }
 
   function hostForced() {
     const host = String(location.hostname || '').toLowerCase();
-    for (const h of (CFG.forceHosts || [])) {
-      const s = String(h || '').trim().toLowerCase();
+    for (const s of forcedHosts()) {
       if (s && (host === s || host.endsWith('.' + s))) return true;
     }
     return false;
+  }
+
+  function forceHere() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(FORCE_KEY) || '[]');
+      const list = Array.isArray(arr) ? arr : [];
+      const host = String(location.hostname || '').toLowerCase();
+      if (host && list.indexOf(host) < 0) list.push(host);
+      localStorage.setItem(FORCE_KEY, JSON.stringify(list));
+    } catch (e) { /* ignore */ }
   }
 
   function readSiteCache() {
@@ -410,7 +434,7 @@
       const obj = JSON.parse(localStorage.getItem(SITE_KEY) || '{}');
       const rec = obj && obj[location.hostname];
       if (!rec) return null;
-      const ttl = rec.ok ? CFG.siteTtl : Math.min(CFG.siteTtl, 30 * 60 * 1000);
+      const ttl = rec.ok ? CFG.siteTtl : Math.min(CFG.siteTtl, NEG_TTL);
       if (Date.now() - Number(rec.at || 0) > ttl) return null;
       return rec;
     } catch (e) {
@@ -439,7 +463,13 @@
     const d = json.data;
     if (!Array.isArray(d) || !d.length) return false;
     if (!d.some((it) => it && typeof it.model_name === 'string')) return false;
-    return !!(json.usable_group || json.group_ratio || json.supported_endpoint);
+    if (json.usable_group || json.group_ratio || json.supported_endpoint) return true;
+    // 有的中转站把外壳字段裁掉了（或者走的是精简版/反代过的接口），但模型条目里
+    // 仍带着 new-api 自己的字段名——这些不是通用约定，出现基本就是这个后端。
+    return d.some((it) => it && typeof it === 'object' && (
+      it.enable_groups !== undefined || it.quota_type !== undefined ||
+      it.model_ratio !== undefined || it.completion_ratio !== undefined ||
+      it.supported_endpoint_types !== undefined));
   }
 
   async function probeJson(path, timeoutMs) {
@@ -543,8 +573,11 @@
   }
 
   async function confirmSite() {
-    if (site.checked) return site.ok;
+    if (site.checked && site.ok) return true;
     if (site.probing) return site.probing;
+    // 判负之后不锁死：隔 RETRY_GAP 再探。站点可能只是这一次网络抖动、CSP 挡了一下，
+    // 或者 SPA 还没把卡片渲染出来就先被我们问了一遍。
+    if (!site.ok && site.nextProbeAt && Date.now() < site.nextProbeAt) return false;
     site.probing = (async () => {
       if (!onPlazaPath()) {
         site.why = 'not-plaza';
@@ -555,9 +588,19 @@
         return true;
       }
       const cached = readSiteCache();
-      if (cached) {
-        site.ok = !!cached.ok; site.checked = true; site.why = 'cache:' + (cached.why || '');
-        return site.ok;
+      if (cached && cached.ok) {
+        site.ok = true; site.checked = true; site.why = 'cache:' + (cached.why || '');
+        return true;
+      }
+      if (cached && !cached.ok) {
+        // 负结果只在 NEG_TTL 内有效，过了这段时间就重新探
+        const until = Number(cached.at || 0) + Math.min(CFG.siteTtl, NEG_TTL);
+        if (Date.now() < until) {
+          site.checked = false;
+          site.nextProbeAt = Math.max(site.nextProbeAt, until);
+          site.why = 'cache-neg:' + (cached.why || '');
+          return false;
+        }
       }
       // 页面上根本没有候选卡片时不做探测，避免在无关站点上多发请求
       if (!hasCandidateCards()) {
@@ -583,9 +626,14 @@
         if (probe.json) break;
       }
 
-      // 兜底：/api/status 被拦或没有特征时，看 /api/pricing 的响应结构
+      // 兜底 ①：/api/status 被拦或没有特征时，看 /api/pricing 的响应结构
+      let modelNames = 0;
       for (const b of bases) {
         const pr = await probeJson(b + '/api/pricing', 6000);
+        const d = pr.json && Array.isArray(pr.json.data) ? pr.json.data : null;
+        if (d) {
+          modelNames = d.filter((it) => it && typeof it.model_name === 'string').length;
+        }
         if (isPricingPayload(pr.json)) {
           site.ok = true; site.checked = true; site.why = 'pricing-json';
           writeSiteCache(true, site.why);
@@ -593,6 +641,16 @@
           return true;
         }
         if (pr.json) break;
+      }
+
+      // 兜底 ②：价格表能拿到一份 model_name 列表，页面上又确实是模型卡片。
+      // 外壳字段被裁掉的中转站靠这条也能认出来（卡片要带「复制模型名称」这类按钮，
+      // 普通站点不会有）。
+      if (modelNames > 0 && copyishButtons().length) {
+        site.ok = true; site.checked = true; site.why = 'pricing-models';
+        writeSiteCache(true, site.why);
+        log('site confirmed:', site.why);
+        return true;
       }
 
       // 最后一道：前端页面自带的 New API 指纹（只在已经出现候选卡片时才看）
@@ -604,10 +662,13 @@
         return true;
       }
 
-      site.ok = false; site.checked = true;
+      // 认不出来：只记很短一段负缓存，并留好下次重试的时间点。
+      // 以前这里 site.checked=true + 30 分钟缓存，等于把整页判了死刑。
+      site.ok = false; site.checked = false;
       site.why = 'no-signature';
+      site.nextProbeAt = Date.now() + RETRY_GAP;
       writeSiteCache(false, site.why);
-      log('site not recognized, skip');
+      log('site not recognized, retry in', RETRY_GAP, 'ms');
       return false;
     })();
     try {
@@ -642,6 +703,9 @@
       // 只认「正好这一页」或「这一页带查询串」；/pricing/xxx 是详情页，不算
       if (after === '' || after === '/') return true;
     }
+    // 兜底：路由名不在名单里（各 fork 起名五花八门：/store、/plaza、/square…），
+    // 但页面上确实是一堆带「复制模型名称」按钮的模型卡片 —— 那就是广场。
+    if (CFG.plazaFallback !== false && hasCandidateCards()) return true;
     return false;
   }
 
@@ -4416,13 +4480,61 @@
 
   let lastTickAt = 0;
   function tick() {
-    if (enabled) { sweep(); return; }
-    // 未启用时（还在等卡片出现 / 等站点识别）限流：DOM 频繁变动的站点上
     // 不至于每次 mutation 都跑一遍 querySelectorAll。
     const t = Date.now();
     if (t - lastTickAt < 600) return;
     lastTickAt = t;
-    tryEnable().then((ok) => { if (ok) sweep(); }).catch(() => {});
+    tryEnable().then((ok) => {
+      if (ok) { removeHint(); sweep(); } else { updateHint(); }
+    }).catch(() => {});
+  }
+
+  /* ---------------- 认不出站点时的兜底入口 ----------------
+   * 站点识别看的是 /api/status、/api/pricing 的响应形状和页面指纹；中转站往往
+   * 改标题、裁字段、把接口反代到别的路径，识别就可能落空。落空之后页面上以前
+   * 什么都不会出现，用户完全无从下手——所以右下角放一个胶囊，只要页面上确实是
+   * 一堆「复制模型名称」的模型卡片，就让人手动启用一次（按域名记住）。
+   */
+  const hint = { host: null };
+
+  function removeHint() {
+    if (hint.host) { hint.host.remove(); hint.host = null; }
+  }
+
+  function ensureHint() {
+    if (hint.host && hint.host.isConnected) return hint.host;
+    if (!document.body) return null;
+    const host = document.createElement('div');
+    host.id = 'nad-hint-host';
+    host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;' +
+      'z-index:2147483000;pointer-events:auto;';
+    const root = host.attachShadow({ mode: 'open' });
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '启用模型检测';
+    btn.title = '没识别出这是 New API 站点。如果这里确实是模型广场，点一下强制启用（按域名记住）';
+    btn.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:6px;' +
+      'padding:8px 14px;border-radius:999px;background:#2563eb;color:#fff;cursor:pointer;' +
+      'font:500 13px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
+      'box-shadow:0 6px 20px rgba(37,99,235,.35);';
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      forceHere();
+      site.ok = true; site.checked = true; site.why = 'forceHosts'; site.nextProbeAt = 0;
+      tryEnable().then((ok) => {
+        if (ok) { removeHint(); sweep(); toast('已启用模型检测'); }
+      }).catch(() => {});
+    });
+    root.appendChild(btn);
+    document.body.appendChild(host);
+    hint.host = host;
+    return host;
+  }
+
+  function updateHint() {
+    if (enabled || !onPlazaPath() || !hasCandidateCards()) { removeHint(); return; }
+    ensureHint();
   }
 
   function start() {
@@ -4461,6 +4573,25 @@
     const replace = history.replaceState;
     history.pushState = function () { const r = push.apply(this, arguments); scheduleSweep(); return r; };
     history.replaceState = function () { const r = replace.apply(this, arguments); scheduleSweep(); return r; };
+
+    // 控制台里敲 __nadDiag() 就能看到「卡在哪一步」：
+    // 站点识别结果 / 广场路径判断 / 候选卡片数 / 已注入按钮数。
+    try {
+      window.__nadDiag = () => ({
+        href: location.href,
+        enabled,
+        site: {
+          ok: site.ok, checked: site.checked, why: site.why,
+          retryInMs: Math.max(0, (site.nextProbeAt || 0) - Date.now()),
+        },
+        plaza: onPlazaPath(),
+        candidates: hasCandidateCards(),
+        copyishButtons: copyishButtons().length,
+        cards: document.querySelectorAll('[data-slot="card"]').length,
+        buttons: document.querySelectorAll('[data-nad-detect]').length,
+        ui: !!(ui.host && ui.host.isConnected),
+      });
+    } catch (e) { /* ignore */ }
 
     log('started on', location.href);
   }
