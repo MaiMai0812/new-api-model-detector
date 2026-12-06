@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.11
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；站点识别失败不会再把整页锁死（45 秒后自动重探），路由名不认但页面上确实是模型卡片时也照常注入，实在认不出会在右下角给一个「启用模型检测」的按钮；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @version      1.5.16
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；站点识别失败不会再把整页锁死（45 秒后自动重探），路由名不认但页面上确实是模型卡片时也照常注入，实在认不出会在右下角给一个「启用模型检测」的按钮；检测按钮内联排在复制按钮左侧、和它同一层（不再绝对定位钉在卡片角上，因此不会浮到相邻卡片上方），复制按钮自己就是绝对定位的站点才退回按卡片坐标找空位，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -4046,6 +4046,87 @@
     } catch (e) { return false; }
   }
 
+  /* ---------------------------------------------------------------
+   * 首选位置：和复制按钮排在同一层、同一条控件行里（留在 DOM 流里）。
+   *
+   * 以前一律 position:absolute + z-index:30~60 钉在卡片坐标系上：绝对定位不受卡片
+   * 排版的任何约束，层级又比整张卡片高，卡片边缘一圆角、hover 一抬起、grid 一贴紧，
+   * 图标就画到相邻那张卡上面去了（用户反馈）。内联进复制按钮所在的那一排，位置由
+   * 站点自己的排版决定，层级和复制按钮完全一样，既不会浮到邻居卡片上，也不用跟着
+   * 站点改版反复找空位。
+   * --------------------------------------------------------------- */
+  // 内联位置会不会压到卡片上别的控件（「详情 >」这类贴在复制的邻近图标）。
+  // 只看真相交（留 0 间距）：同一排里两个控件边贴边是常态，不该算冲突。
+  function inlineBlockedBy(card, rect) {
+    if (!card || !card.querySelectorAll) return null;
+    let list;
+    try { list = card.querySelectorAll('button, a[href], [role="button"]'); } catch (e) { return null; }
+    const area = Math.max(1, rect.width * rect.height);
+    for (const o of list) {
+      if (o.hasAttribute && o.hasAttribute('data-nad-detect')) continue;
+      const r = o.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      // 铺满卡片的整层 <a> 叠层不参与（它不是「旁边那个图标」）
+      if (r.width * r.height > area * 8) continue;
+      if (rect.right <= r.left + 0.5 || rect.left >= r.right - 0.5 ||
+          rect.bottom <= r.top + 0.5 || rect.top >= r.bottom - 0.5) continue;
+      return o;
+    }
+    return null;
+  }
+
+  function placeInline(card, btn, copyBtn) {
+    if (!btn.isConnected) return false;
+    if (!copyBtn || !copyBtn.isConnected || !copyBtn.parentElement) return false;
+    // 复制按钮自己就钉在右上角（absolute / fixed）时，插进去会落到文字流里、离它十万八千里，
+    // 这种情况交给下面那套绝对定位逻辑。
+    if (isOutOfFlow(copyBtn)) return false;
+    /* 插进去之前先算一遍「会落在哪」：别的控件（「详情 >」那种贴在复制的邻近图标）
+     * 已经占了这个位置就别插 —— 插进去再拔出来会让图标闪，还会把 mutation 观察器
+     * 刷爆。用复制按钮的矩形 + 自己的尺寸预演，全程不动 DOM。 */
+    const ar0 = copyBtn.getBoundingClientRect();
+    const mr = parseFloat(String(btn.style.marginRight || '0')) || 0;
+    const ownW = Math.round(btn.getBoundingClientRect().width || 26) || 26;
+    const ownH = Math.round(btn.getBoundingClientRect().height || 26) || 26;
+    if (ar0.width && ar0.height) {
+      const pred = {
+        left: ar0.left - ownW - mr, right: ar0.left - mr,
+        top: ar0.top + (ar0.height - ownH) / 2, bottom: ar0.top + (ar0.height + ownH) / 2,
+        width: ownW, height: ownH,
+      };
+      if (inlineBlockedBy(card, pred)) return false;
+    }
+    // 必须是「复制按钮左边紧挨着的那一个」，站点重渲染挪走了就补回来
+    if (copyBtn.previousElementSibling !== btn) {
+      try { copyBtn.parentElement.insertBefore(btn, copyBtn); } catch (e) { return false; }
+    }
+    btn.style.position = 'relative';
+    btn.style.left = 'auto';
+    btn.style.right = 'auto';
+    btn.style.top = 'auto';
+    btn.style.bottom = 'auto';
+    btn.style.zIndex = '6';
+    const br = btn.getBoundingClientRect();
+    const ar = copyBtn.getBoundingClientRect();
+    if (!br.width || !br.height || !ar.width || !ar.height) return false;
+    // 真的贴上了才算数：中间隔着别的控件、或者这一排把按钮甩到大半个卡片之外，都不算
+    const gap = ar.left - br.right;
+    if (gap < -2 || gap > 24) return false;
+    // 真正插进去之后再确认一次：旁边那排要是刚好也动了，这一次就先让开
+    if (inlineBlockedBy(card, br)) return false;
+    const dy = Math.abs((br.top + br.height / 2) - (ar.top + ar.height / 2));
+    if (dy > Math.max(8, ar.height * 0.6)) return false;
+    if (card && card.getBoundingClientRect) {
+      const cr = card.getBoundingClientRect();
+      // 内联也可能被挤到卡片外面（那一排本身就溢出）；那样还不如绝对定位可控
+      if (cr.width && (br.right > cr.right + 2 || br.left < cr.left - 2)) return false;
+    }
+    btn.dataset.nadPlaced = 'inline';
+    btn.__nadCard = card;
+    btn.__nadCopy = copyBtn;
+    return true;
+  }
+
   // 卡片坐标系里的空位搜索：从复制按钮左侧紧贴着开始往左扫，第一个既不压到
   // 任何控件、又完整落在卡片里的位置就用它。
   // 旧版是「被压住就再多让开 6px」，方向固定往左推——碰上左边正好是「详情 >」
@@ -4104,6 +4185,21 @@
       const ccs = getComputedStyle(card);
       if (ccs.position === 'static') card.style.position = 'relative';
     } catch (e) { /* ignore */ }
+    /* 绝对定位的包含块是**最近的定位祖先**，不是我们算坐标时用的那张卡片。
+     * 复制按钮常常被包在一层 position:relative、宽度 0 的小容器里（Semi 站就是这样），
+     * 按钮插在那儿、left/top 却按卡片原点算，位置会整体平移一个卡片宽 ——
+     * 图标直接画到右边那张卡上（用户反馈的「浮在其他卡片上方」）。
+     * 所以绝对定位这条路，必须把按钮挂成卡片的直接子节点。 */
+    if (btn.parentElement !== card) {
+      try { card.appendChild(btn); } catch (e) { /* ignore */ }
+    }
+    if (btn.offsetParent && btn.offsetParent !== card) {
+      // 卡片里还有别的定位祖先在中间（例如卡片本身 static 但父级 relative），放弃绝对定位
+      btn.style.position = 'relative';
+      btn.style.left = 'auto'; btn.style.right = 'auto';
+      btn.style.top = 'auto'; btn.style.bottom = 'auto';
+      return;
+    }
     const size = Math.round(btn.getBoundingClientRect().height || 26) || 26;
     btn.style.position = 'absolute';
     btn.style.width = size + 'px';
@@ -4142,6 +4238,20 @@
       applyVeil(true);
       return;
     }
+    /* ① 首选：和复制按钮同一层（内联进那一排控件）。
+     * 内联成功就直接收工 —— 不再判 overlapsSibling：同一排里两个按钮本来就紧贴着，
+     * pad=2 的相交判定必然成立，以前的代码因此每次都把按钮从行里拽出来改成绝对定位，
+     * 「内联」这条路从来没走通过。 */
+    if (placeInline(card, btn, copyBtn)) {
+      if (isCovered(btn) && n === 0) {
+        // 卡片上那层铺满的 <a> 叠层盖住了它：抬一层就够（内联按钮的几何位置本来就在
+        // 卡片内部，抬高层级不会画到邻居身上）。
+        btn.style.zIndex = '8';
+        setTimeout(() => fixPlacement(card, btn, copyBtn, 1), 140);
+      }
+      return;
+    }
+    /* ② 排不进那一排（复制按钮自己钉在角落 / 这一排挤满了）：退回绝对定位 + 找空位 */
     const bad = isCovered(btn) || overlapsSibling(btn, card) || outsideCard(btn, card);
     if (!bad) return;
     if (n === 0) {
@@ -4179,7 +4289,36 @@
     return false;
   }
 
+  /* 这一层到底是不是「一张卡」。
+   * 卡片里只有一个「复制模型名」入口；一个容器里塞着好几个，那就是模型列表 / 整页骨架。
+   * 以前没有这条判据，兜底注入会一路走到 .wrap 上，在工具栏旁插一颗按钮，
+   * 那颗按钮再被所有卡片的祖先包含，于是「这张卡已有按钮」的闸门把整页卡片全挡掉了。 */
+  function cardLikeScope(el, copyBtn) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el === document.body || el === document.documentElement) return false;
+    let list;
+    try {
+      list = el.querySelectorAll('button[aria-label], button[data-tip], button[title], [role="button"]');
+    } catch (e) { return false; }
+    let n = 0;
+    for (const b of list) {
+      if (b === copyBtn) { n += 1; continue; }
+      const label = ((b.getAttribute('aria-label') || '') + ' ' +
+        (b.getAttribute('data-tip') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+      if (!label) continue;
+      if (/复制模型|複製模型|copy model/i.test(label) ||
+          /(^|\s)(复制|複製|copy)(\s|$)/i.test(label)) n += 1;
+      if (n > 1) return false;
+    }
+    return n <= 1;
+  }
+
   function attach(card, copyBtn, modelName, sheet) {
+    /* 硬闸门：一张卡片只留一颗按钮。
+     * injectGeneric 会把 card 换成更大的祖先（betterCardScope），换完之后以前不再复查，
+     * 于是同一张卡被反复插进按钮，最后叠成一摞（mock v2 里量到 6 颗）。 */
+    if (card && card.querySelector && card.querySelector('[data-nad-detect]')) return;
+    if (card && !cardLikeScope(card, copyBtn)) return;
     const btn = makeButton(copyBtn);
     btn.addEventListener('click', (ev) => {
       ev.preventDefault();
@@ -4201,7 +4340,9 @@
     }
     // 复制按钮自己就是 absolute / fixed 定位时（有的站把它钉在卡片右上角），
     // 插进去的按钮会落在文字流里，离它十万八千里。这种情况直接按卡片坐标摆。
-    if (isOutOfFlow(copyBtn)) {
+    // 其余情况留在 DOM 流里、和复制按钮同一层 —— 只有真的贴不上（量出来位置不对）
+    // 才退回绝对定位。
+    if (!placeInline(card, btn, copyBtn) && isOutOfFlow(copyBtn)) {
       placeBeside(card, btn, copyBtn, 0);
     }
     // 有站点把「详情」之类的东西叠在同一位置（或用 transform 挤在一起），
@@ -4299,6 +4440,10 @@
       if (card.querySelector('[data-nad-detect]')) continue;
       // 再往上找一层更像「整张卡片」的容器：head 那条太矮，absolute 定位会算错
       card = betterCardScope(card);
+      // 换成祖先之后必须重新查一遍：那一层很可能已经有按钮了
+      if (card.querySelector('[data-nad-detect]')) continue;
+      // 往上找的时候可能已经走到「卡片列表 / 整页容器」那一层了，那种地方不能插
+      if (!cardLikeScope(card, b)) continue;
       attach(card, b, readModelName(card) || readModelName(host) || '', inSheetLayer(card));
     }
   }
@@ -4436,7 +4581,31 @@
     const semi = semiModelCards();
     for (let i = 0; i < semi.length; i++) injectIntoCard(semi[i]);
     injectGeneric();
+    pruneDuplicates();
     applyVeil();
+  }
+
+  /* 历史遗留的叠层：同一张卡片里如果有多颗按钮，只留第一颗。
+   * 早先的版本反复插过，页面上可能已经叠着好几颗 —— 它们位置完全重合，
+   * 中心点命中的是最后插进去的那颗，点下去还可能开两个弹层。 */
+  function pruneDuplicates() {
+    const all = document.querySelectorAll('[data-nad-detect]');
+    if (all.length < 2) return;
+    let dropped = 0;
+    for (const n of all) {
+      const card = buttonCard(n);
+      if (!card) continue;
+      const own = card.querySelectorAll('[data-nad-detect]');
+      if (own.length < 2) continue;
+      // 以 DOM 顺序的第一颗为准（injectIntoCard 插的那颗在控件行里，位置最稳）
+      for (let i = 1; i < own.length; i += 1) {
+        const extra = own[i];
+        if (extra.hasAttribute('data-nad-sheet')) continue;
+        extra.remove();
+        dropped += 1;
+      }
+    }
+    if (dropped) log('pruned', dropped, 'duplicate buttons');
   }
 
   let sweepScheduled = false;
