@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.9
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @version      1.5.10
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；检测按钮按卡片右上角的实际空位摆放，不与「详情」等控件叠在一起，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -3445,12 +3445,25 @@
     return null;
   }
 
-  const MODELISH = /^[A-Za-z0-9][A-Za-z0-9._:\/\-]{1,78}$/;
+  const MODELISH = /^[A-Za-z0-9~][A-Za-z0-9._:\/\-|]{1,78}$/;
   const NAME_BLACKLIST = /^(default|auto|vip|svip|all|group|groups|model|models|copy|code|openai|anthropic|gemini|azure|input|output|cache|status|unknown)$/i;
+
+  // /api/pricing 里有没有这个 model_name —— 有就是铁证，不必再猜形状。
+  // （有的站把模型起名成 `只有1k`、`auto`、`1k|2k`，任何「像不像模型名」的
+  //  启发式都会把它们挡掉；而价格表是站点自己给的清单，直接查它最准。）
+  function knownModelName(name) {
+    const p = state.pricing;
+    if (!p || !p.map || !name) return false;
+    try { return p.map.has(String(name).trim()); } catch (e) { return false; }
+  }
 
   function modelNameFromText(t) {
     const s = String(t || '').trim();
     if (!s || s.length > 80) return '';
+    // 拒绝站点地址（页头「复制 URL」旁边写的就是它）
+    if (s.indexOf('://') >= 0 || /^www\./i.test(s)) return '';
+    // 价格表里有这个名字 → 直接认，跳过下面所有形状判断与黑名单
+    if (knownModelName(s)) return s;
     if (!MODELISH.test(s)) return '';
     // 站点页头有「复制 URL / 复制链接」按钮，旁边的文字就是站点地址；
     // 那不是模型名，绝不能拿它去查价格表。
@@ -4387,6 +4400,11 @@
       enabled = true;
       ensureUI();
       scanStorageForCredentials();
+      // 先把价格表拉一次（站点自己渲染广场时也会请求同一个 /api/pricing）：
+      // 读模型名时会拿它当白名单 —— `只有1k`、`auto`、`~perplexity/...` 这类
+      // 过不了「像模型名」启发式的名字，只有对上价格表才知道它是真的模型。
+      // 拉不到不影响使用（只是那几张卡按原来的启发式走）。
+      loadPricing(false).catch(() => {});
       return true;
     })();
     try {
