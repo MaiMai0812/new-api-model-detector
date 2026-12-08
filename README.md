@@ -5,7 +5,7 @@
 - 每张模型卡片右上角多一个检测图标：点开列出这个模型的所有**分组**，选一个分组就用当前登录账号往游乐场接口发一句 `hi`，直接看到**输出 / 报错 / 等待时间 / TPS**。
 - 面板里带一个**指纹检测**：取样方式与判定算法原样对齐 [lm.ikale.io](https://lm.ikale.io)，用同一份样本库判断这背后到底是哪个模型。
 
-脚本：`new-api-group-detector.user.js`（v1.5.18）
+脚本：`new-api-group-detector.user.js`（v1.5.19）
 
 ![卡片上的检测按钮](docs/img/card-button.png)
 
@@ -129,6 +129,11 @@
 ---
 
 ## 更新记录
+
+### v1.5.19
+
+- **按发布要求改元数据**：`@author` 改为 `Airis_`，`@description` 精简到用户指定的那段（148 字符），去掉原来的兼容性说明与指纹检测描述。
+- 版本号 1.5.18 → 1.5.19。行为零改动，`node --check` 通过，`_probe/test_greasy_meta.py` 输出 `minified_flag_lines: []`、`description_len: 148`、`license: MIT`、`PARSE_OK`。
 
 ### v1.5.18
 

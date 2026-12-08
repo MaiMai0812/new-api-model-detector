@@ -2,9 +2,9 @@
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
 // @license      MIT
-// @version      1.5.18
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加检测按钮：点击列出该模型的所有分组，选中后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示输出 / 报错 / 等待时间 / TPS。兼容 shadcn 与 Semi Design 两套卡片（含只有 copy 图标的复制按钮），详情抽屉与详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，带 `~` 前缀 / 中文 / 含 `|` 的模型按 /api/pricing 白名单认；站点识别失败不锁死页面（45 秒后自动重探），认不出时右下角给「启用模型检测」按钮；检测按钮内联排在复制按钮左侧、与之同层，不会浮到相邻卡片上方，详情浮层打开时整体隐藏。内置「指纹检测」，取样与判定算法对齐 lm.ikale.io，样本库走 GM_xmlhttpRequest 下载，不受站点 CSP 限制。
-// @author       you
+// @version      1.5.19
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加检测按钮：点击列出该模型的所有分组，选中后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示输出 / 报错 / 等待时间 / TPS。
+// @author       Airis_
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
