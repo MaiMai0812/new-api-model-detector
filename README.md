@@ -5,7 +5,7 @@
 - 每张模型卡片右上角多一个检测图标：点开列出这个模型的所有**分组**，选一个分组就用当前登录账号往游乐场接口发一句 `hi`，直接看到**输出 / 报错 / 等待时间 / TPS**。
 - 面板里带一个**指纹检测**：取样方式与判定算法原样对齐 [lm.ikale.io](https://lm.ikale.io)，用同一份样本库判断这背后到底是哪个模型。
 
-脚本：`new-api-group-detector.user.js`（v1.5.17）
+脚本：`new-api-group-detector.user.js`（v1.5.18）
 
 ![卡片上的检测按钮](docs/img/card-button.png)
 
@@ -129,6 +129,11 @@
 ---
 
 ## 更新记录
+
+### v1.5.18
+
+- **给内联的第三方库补来源注释**。Greasy Fork 的代码规则（`config/locales/en.yml:1173`）要求内联库必须带来源信息（URL 和/或名称与版本）。`FP_UNZSTD` 已确认就是 npm 上的 `fzstd`：把两边的**字符串字面量集合**取出来比，脚本的 7 个字面量（`invalid zstd data`、`window size too large (>2046MB)`、`invalid block type`、`FSE accuracy too high`、`match distance too far back`、`unexpected EOF`、`object`）**100% 落在 fzstd@0.1.1 的 16 个里**，多出来的 4 个（`undefined`、`fzstd`、`use strict`、`number`）是 UMD 外壳和模块名。注释已写成 `来源：fzstd v0.1.1 — https://github.com/101arrowz/fzstd — MIT License`。另外两段（`FP_ENGINE` / `FP_LANGS`）是 lm.ikale.io 自研代码，不是第三方库，注释里也标明了。
+- 版本号 1.5.17 → 1.5.18。行为零改动，`node --check` 通过，`_probe/_verify_blocks_runtime.js` 仍 `ALL OK`，`_probe/test_greasy_meta.py` 仍 `minified_flag_lines: []`、`max_line_len: 551`。
 
 ### v1.5.17
 
