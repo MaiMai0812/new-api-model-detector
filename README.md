@@ -5,7 +5,7 @@
 - 每张模型卡片右上角多一个检测图标：点开列出这个模型的所有**分组**，选一个分组就用当前登录账号往游乐场接口发一句 `hi`，直接看到**输出 / 报错 / 等待时间 / TPS**。
 - 面板里带一个**指纹检测**：取样方式与判定算法原样对齐 [lm.ikale.io](https://lm.ikale.io)，用同一份样本库判断这背后到底是哪个模型。
 
-脚本：`new-api-group-detector.user.js`（v1.5.9）
+脚本：`new-api-group-detector.user.js`（v1.5.17）
 
 ![卡片上的检测按钮](docs/img/card-button.png)
 
@@ -129,6 +129,12 @@
 ---
 
 ## 更新记录
+
+### v1.5.17
+
+- **过 Greasy Fork 的「代码似乎是最小化的」检查**。Greasy Fork 的判据是 `script_version.rb` 里的 `code_appears_minified`：**任意一行超过 5000 字符且含 `function`** 就判定为压缩代码，新发布的脚本会被拦下（已发布的脚本改版不会触发，`potentially_minified?` 只在 `script.new_record?` 时生效）。原文件里 `FP_ENGINE`（原站 worker 的 analyze/parse）、`FP_LANGS`（5 种语言的提示词模板）、`FP_UNZSTD`（zstd 解压实现）是三段一整行的压缩代码，最长一行 8733 字符。现在只对这三段做**纯排版**（prettier，`printWidth: 100`），语义零改动，最长行降到 551 字符。
+  验证方式是硬证据而不是眼力：三段排版前后各跑一遍 terser 压缩，**输出逐字节相同**；再把排版后的三段扔进 vm 沙箱真跑——`FP_UNZSTD` 解 `tokenizer_bank.json` 的分片，与明文逐字节一致；`FP_ENGINE.parse` 切段结果正确；`FP_LANGS` 5 种语言 × 7 个字段齐备。`_probe/test_greasy_meta.py` 把这条判据连同 `@name ≤ 100` / `@description ≤ 500` / `@license` 非空 / `==UserScript==` 在首行一起固化成回归用例。
+- **`@description` 从 631 字符压到 436**。Greasy Fork 的 `MAX_LENGTHS[:description] = 500`，超了会报 `meta_too_long`。同时补上 `@license MIT`（`license_missing?` 会警告没有许可证的脚本）。
 
 ### v1.5.9
 

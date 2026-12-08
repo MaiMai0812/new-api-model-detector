@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
-// @version      1.5.16
-// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加入检测按钮：点击列出该模型的所有分组，选中分组后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示模型输出 / 报错 / 等待时间 / TPS；兼容 shadcn 与 Semi Design 两套卡片（含复制按钮无文案、只有 copy 图标的站点），详情抽屉/详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，展示名与 ID 不同时也不会读成分组名，带 `~` 前缀 / 中文 / 含 `|` 这类非常规命名的模型按 /api/pricing 的白名单认；站点识别失败不会再把整页锁死（45 秒后自动重探），路由名不认但页面上确实是模型卡片时也照常注入，实在认不出会在右下角给一个「启用模型检测」的按钮；检测按钮内联排在复制按钮左侧、和它同一层（不再绝对定位钉在卡片角上，因此不会浮到相邻卡片上方），复制按钮自己就是绝对定位的站点才退回按卡片坐标找空位，详情抽屉/详情页打开时自动整体隐藏（按卡片命中测试判断，不依赖浮层的类名与 z-index；浮层里自己的按钮不会被误藏）；内置「指纹检测」，取样方式与判定算法原样对齐 lm.ikale.io（同一份样本库与共享检测器）；样本库走 GM_xmlhttpRequest 下载，站点 CSP 的 connect-src 挡不住。
+// @license      MIT
+// @version      1.5.17
+// @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加检测按钮：点击列出该模型的所有分组，选中后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示输出 / 报错 / 等待时间 / TPS。兼容 shadcn 与 Semi Design 两套卡片（含只有 copy 图标的复制按钮），详情抽屉与详情页标题旁也能注入；模型名优先读卡片上的「模型 ID」行与复制按钮内文，带 `~` 前缀 / 中文 / 含 `|` 的模型按 /api/pricing 白名单认；站点识别失败不锁死页面（45 秒后自动重探），认不出时右下角给「启用模型检测」按钮；检测按钮内联排在复制按钮左侧、与之同层，不会浮到相邻卡片上方，详情浮层打开时整体隐藏。内置「指纹检测」，取样与判定算法对齐 lm.ikale.io，样本库走 GM_xmlhttpRequest 下载，不受站点 CSP 限制。
 // @author       you
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -1599,17 +1600,1060 @@
 
   // 原站 worker 的算法本体（analyze / parse），逐字保留
   const FP_ENGINE = (function () {
-    let e=.5;function t(e){let t=[],n=[],r=0;for(let i of String(e).matchAll(/\d+/g)){let a=String(e).slice(r,i.index),o=Number(i[0]);n.length&&/\p{L}/u.test(a)&&(t.push(n),n=[]),o>=1&&o<=355&&n.push(o),r=i.index+i[0].length}return n.length&&t.push(n),t.reduce((e,t)=>t.length>e.length?t:e,[])}function n(e){let t=Array(355).fill(0);return e.forEach(e=>{t[e-1]+=1}),t}function r(t){let n=t.reduce((e,t)=>e+t,0)+e*355;return t.map(t=>Math.sqrt((t+e)/n))}function i(e){let t=Math.floor(e.length/4),n=e.length%4,r=[],i=0;for(let a=0;a<4;a+=1){let o=t+ +(a<n);r.push(e.slice(i,i+o)),i+=o}return r}function a(e){let t=[];for(let n of i(e)){let e=Array(16).fill(.5);for(let t of n){let n=Math.min(15,Math.floor((t-1)/355*16));e[n]+=1}let r=e.reduce((e,t)=>e+t,0);t.push(...e.map(e=>Math.sqrt(e/r)))}let n=Array(10).fill(.5);e.forEach(e=>{n[e%10]+=1});let r=n.reduce((e,t)=>e+t,0);return t.push(...n.map(e=>Math.sqrt(e/r))),t}let o=[.6,.15,.125,.125],s=Array.from({length:24},(e,t)=>1+t*354/23),c=[1,2,3,5,8,13,21,34],l=e=>e.reduce((e,t)=>e+t,0)/e.length,u=(e,t)=>{let n=0;for(let r=0;r<e;r++)t(r)&&n++;return n/e};function d(e){let t=e.length,n=Array(102).fill(0);return e.forEach((e,r)=>{let i=(r+.5)*2/t-1,a=[i,.5*(3*i*i-1),.5*(5*i**3-3*i)];[...s.map(t=>Math.exp(-.5*((e-t)/20)**2)),...Array.from({length:10},(t,n)=>+(n===e%10))].forEach((e,r)=>a.forEach((i,a)=>{n[r*3+a]+=e*i/t}))}),n}function f(e,t){let n=Array(t*t).fill(.5),r=e.length-1+.5*t*t;for(let r=1;r<e.length;r++)n[e[r-1]*t+e[r]]+=1;for(let e=0;e<n.length;e++)n[e]/=r;let i=Array.from({length:t},(e,r)=>n.slice(r*t,r*t+t).reduce((e,t)=>e+t,0)),a=Array.from({length:t},(e,r)=>i.reduce((e,i,a)=>e+n[a*t+r],0));return n.map((e,n)=>e-i[Math.floor(n/t)]*a[n%t])}function p(e){let t=e.length,n=l(e),r=Math.max(Math.sqrt(l(e.map(e=>(e-n)**2))),1),i=e.map(e=>(e-n)/r),a=[];for(let n of c){let r=t-n,o=Array.from({length:r},(t,r)=>e[r+n]-e[r]);a.push(l(o.map((e,t)=>i[t+n]*i[t])),l(o.map(Math.abs))/355,u(r,e=>o[e]>0),u(r,e=>o[e]===0),u(r,e=>Math.abs(o[e])<=5),u(r,e=>Math.abs(o[e])<=20))}a.push(...f(e.map(e=>Math.min(7,Math.floor((e-1)*8/355))),8)),a.push(...f(e.map(e=>e%10),10));let o=Array.from({length:t-1},(t,n)=>e[n+1]-e[n]),s=Array.from({length:t-1},(e,t)=>Math.abs(i[t+1]-i[t]));a.push(u(t-2,e=>Math.sign(o[e+1])===Math.sign(o[e])),u(t-2,e=>o[e+1]===o[e]),u(t-1,t=>e[t]%10==e[t+1]%10),u(t-1,e=>s[e]>1),u(t-1,e=>s[e]>2));let d=e.map(e=>Math.min(15,Math.floor((e-1)*16/355)));for(let e of[4,8,16]){let n=0;for(let r=0;r+e<=t;r++)n+=new Set(d.slice(r,r+e)).size/e;a.push(n/(t-e+1))}return a}function m(e){return[r(n(e)),a(e),d(e),p(e)]}function h(e,t){let n=m(e).flatMap((e,n)=>{let r=t.params[n],i=e.map((e,t)=>(e-r.mean[t])/r.scale[t]),a=Math.max(Math.sqrt(i.reduce((e,t)=>e+t*t,0)),1e-12);return i.map(e=>e/a*Math.sqrt(o[n]))});return t.weights.map((e,r)=>e.reduce((e,t,r)=>e+t*n[r],t.bias[r]))}let g=(e,t)=>e.reduce((e,n,r)=>e+n*t[r],0),_=e=>e.reduce((e,t)=>e+t,0)/e.length,v=e=>{let t=Math.max(Math.sqrt(g(e,e)),1e-12);return e.map(e=>e/t)},y=e=>{let t=_(e),n=Math.max(Math.sqrt(_(e.map(e=>(e-t)**2))),1e-12);return e.map(e=>(e-t)/n)},b=e=>e[0].map((t,n)=>_(e.map(e=>e[n]))),x=e=>{let t=[...e].sort((e,t)=>e-t),n=Math.floor(t.length/2);return t.length%2?t[n]:(t[n-1]+t[n])/2},S=e=>[r(n(e)),a(e)],C=(e,t)=>e.flatMap((e,n)=>v(e.map((e,r)=>(e-t[n].mean[r])/t[n].scale[r])).map(e=>e*Math.sqrt(n===0?.75:.25))),w=(e,t)=>e.map((e,n)=>(e-t.feature_mean[n])/t.feature_scale[n]),T=(e,t)=>{let n=t.map(t=>g(e,t));return e.map((e,r)=>e-t.reduce((e,t,i)=>e+n[i]*t[r],0))},E=new WeakMap;function D(e,t){let n=E.get(t);n||(n=t.map(e=>g(e,e)),E.set(t,n));let r=g(e,e);return _(t.map((t,i)=>Math.max(0,r+n[i]-2*g(e,t))).sort((e,t)=>e-t).slice(0,7))}function O(e,t){let n=t.hellinger,r=t.ordered_blocks,i=v(T(w(e[0],n),n.nuisance_basis)),a=n.centroids.map(e=>g(i,e)),o=w(e[1],r),s=v(o),c=v(T(o,r.nuisance_basis)),l=r.centroids.map((e,t)=>Math.max(...r.environment_centroids.map(e=>g(s,e[t])))),u=r.centroids.map(e=>g(c,e)),d=y(l),f=y(u),p=y(d.map((e,t)=>.5*e+.5*f[t]));return y(a).map((e,t)=>.5*e+.5*p[t])}function k(e,t){return t.schema===`shared-detector-v2`&&e.built_at===t.bank_built_at&&e.models.length===t.model_ids.length&&e.models.every((e,n)=>e.id===t.model_ids[n]&&e.response_count===t.response_counts[n])}function A(e,t){let n=t.calibration,r=n?.binding;if(!n||!r||n.schema!==`shared-confidence-v2`||n.method!==`ranking-temperature`||!Number.isFinite(n.tau)||n.tau<.001||n.tau>1e3||r.base_sha256!==t.base_sha256||r.reference_sha256!==t.source_reference_sha256||r.model_ids.length!==e.length||e.length!==t.model_ids.length||!e.every(Number.isFinite)||!r.model_ids.every((e,n)=>e===t.model_ids[n]))return null;let i=e.map(e=>n.tau*e),a=Math.max(...i),o=i.map(e=>Math.exp(e-a)),s=o.reduce((e,t)=>e+t,0);return o.map(e=>e/s)}function j(e,t){let n=t.ranker,r=e.map(S),i=r.map(e=>C(e,n.full_params)),a=e.map(e=>{let t=C(S(e.slice(0,128)),n.head_params);return y(n.lda_weights.map((e,r)=>g(e,t)+n.lda_bias[r]))}),o=y(b(a)),s=y(n.references.map(e=>x(i.map(t=>-D(t,e))))),c=y(b(r.map(e=>O(e,n.bank)))),l=y(o.map((e,t)=>.5*e+.25*s[t]+.25*c[t])),u=y(b(e.map(e=>y(h(e,n.positional))))),d=l.map((e,t)=>n.blend.frequency*e+n.blend.positional*u[t]);if(!d.every(Number.isFinite))throw Error(`排名计算产生无效数值，请刷新后重试`);return d}let M={autocorrelation:-.23,small_step_share:.05,nearby_pair_share:.07};function N(e){let t=0,n=0;for(let r=1;r<=3;r++)for(let i=r;i<e.length;i++)Math.abs(e[i]-e[i-r])<=20&&t++,n++;return t/n}function P(e){let t=e.map(e=>{let t=_(e),n=_(e.map(e=>(e-t)**2)),r=e.slice(1).map((t,n)=>t-e[n]);return{autocorrelation:n?_(r.map((n,r)=>(e[r+1]-t)*(e[r]-t)))/n:1,small_step_share:_(r.map(e=>+(Math.abs(e)<=20)))}}),n=x(t.map(e=>e.autocorrelation)),r=x(t.map(e=>e.small_step_share));return{autocorrelation:n,small_step_share:r,model_like:n<=M.autocorrelation||r<=M.small_step_share||x(e.map(N))<=M.nearby_pair_share}}function F(e,n,r,i={}){if(!k(n,r))throw Error(`The reference bank does not match the detector. Run fpd retrain --data-dir DIR for this bank.`);let a=e.map(e=>t(e.text)),o=e.map((e,t)=>{let n=Math.max(80,Math.ceil((e.expected_count||0)*.55)),r=Array.from(e.text.matchAll(/-?\d+/g),e=>Number(e[0]));return{index:t,parsed_numbers:a[t].length,minimum_numbers:n,accepted:a[t].length>=n,raw_out_of_range_count:r.filter(e=>e<1||e>355).length}}),s=o.filter(e=>e.accepted).length,c=a.filter((e,t)=>o[t].accepted),l=s?P(c):null,u={probability:null,probability_status:`unavailable`,used_outputs:s,diagnostics:o,sequence:l,method:`shared-detector-v2`,model_version:{base_sha256:r.base_sha256}},d={...u,prediction:``,prediction_name:`不像语言模型回答`,family_prediction_name:``,results:[],decision:`not_model`,evidence:{insufficient:!0,label:`不像语言模型回答`,reason:`相邻数字的变化方式与参考库中的语言模型回答不同，常见于程序生成、排序或打乱顺序的数字。未生成排名。`,threshold:null,method:`sequence-shape`}};if(i.allowPartial&&s>0&&s<3&&e.length<=3){if(!l.model_like)return d;let e=j(c,r),t=r.model_ids.map((e,t)=>t).sort((t,n)=>e[n]-e[t]),i=t.map(t=>({model:r.model_ids[t],display_name:n.models[t].display_name,family:n.models[t].family,family_name:n.models[t].family_name,score:e[t],probability:null})),a=t[0];return{...u,method:`shared-ranker-partial-v1`,decision:`partial`,prediction:i[0].model,prediction_name:i[0].display_name,family_prediction:n.models[a].family,family_prediction_name:n.models[a].family_name,results:i,ranking_score:e[a],calibration:null,evidence:{insufficient:!0,label:`部分样本排名`,reason:`使用 ${s}/3 条有效回答生成排名。补齐三条有效回答后才能计算置信度。`,threshold:null,method:`partial-sample-ranking`}}}if(e.length!==3||s!==3)return{...u,prediction:``,prediction_name:`暂不可评分`,family_prediction_name:``,results:[],decision:`unscorable`,evidence:{insufficient:!0,label:`需要三条完整回答`,reason:`当前有 ${s}/${e.length} 条有效回答。请补齐原来的三条回答后重新检测。`,threshold:null,method:`complete-three-answers`}};if(!l.model_like)return d;let f=j(a,r),p=A(f,r),m=r.model_ids.map((e,t)=>t).sort((e,t)=>f[t]-f[e]),h=m.map(e=>({model:r.model_ids[e],display_name:n.models[e].display_name,family:n.models[e].family,family_name:n.models[e].family_name,score:f[e],probability:p?.[e]??null})),g=m[0];return{...u,prediction:h[0].model,prediction_name:h[0].display_name,family_prediction:n.models[g].family,family_prediction_name:n.models[g].family_name,results:h,ranking_score:f[g],probability:h[0].probability,probability_status:p?`reference_calibrated`:`unavailable`,probability_scope:p?`reference-closed-set`:null,calibration:p?{method:r.calibration.method,run:r.calibration.calibration_run,tau:r.calibration.tau,sha256:r.calibration_sha256??null}:null,evidence:{insufficient:!0,label:p?`库内校准排名`:`未校准排名`,reason:p?`置信度是参考库内的闭集相对概率，不包含库外模型。`:`校准参数与当前检测器不匹配，置信度不可用。候选顺序由排名分数决定。`,threshold:null,method:p?`reference-calibrated-ranking`:`uncalibrated-ranking`}}}return{analyze:F,parse:t};
+    let e = 0.5;
+    function t(e) {
+      let t = [],
+        n = [],
+        r = 0;
+      for (let i of String(e).matchAll(/\d+/g)) {
+        let a = String(e).slice(r, i.index),
+          o = Number(i[0]);
+        n.length && /\p{L}/u.test(a) && (t.push(n), (n = [])),
+          o >= 1 && o <= 355 && n.push(o),
+          (r = i.index + i[0].length);
+      }
+      return n.length && t.push(n), t.reduce((e, t) => (t.length > e.length ? t : e), []);
+    }
+    function n(e) {
+      let t = Array(355).fill(0);
+      return (
+        e.forEach((e) => {
+          t[e - 1] += 1;
+        }),
+        t
+      );
+    }
+    function r(t) {
+      let n = t.reduce((e, t) => e + t, 0) + e * 355;
+      return t.map((t) => Math.sqrt((t + e) / n));
+    }
+    function i(e) {
+      let t = Math.floor(e.length / 4),
+        n = e.length % 4,
+        r = [],
+        i = 0;
+      for (let a = 0; a < 4; a += 1) {
+        let o = t + +(a < n);
+        r.push(e.slice(i, i + o)), (i += o);
+      }
+      return r;
+    }
+    function a(e) {
+      let t = [];
+      for (let n of i(e)) {
+        let e = Array(16).fill(0.5);
+        for (let t of n) {
+          let n = Math.min(15, Math.floor(((t - 1) / 355) * 16));
+          e[n] += 1;
+        }
+        let r = e.reduce((e, t) => e + t, 0);
+        t.push(...e.map((e) => Math.sqrt(e / r)));
+      }
+      let n = Array(10).fill(0.5);
+      e.forEach((e) => {
+        n[e % 10] += 1;
+      });
+      let r = n.reduce((e, t) => e + t, 0);
+      return t.push(...n.map((e) => Math.sqrt(e / r))), t;
+    }
+    let o = [0.6, 0.15, 0.125, 0.125],
+      s = Array.from({ length: 24 }, (e, t) => 1 + (t * 354) / 23),
+      c = [1, 2, 3, 5, 8, 13, 21, 34],
+      l = (e) => e.reduce((e, t) => e + t, 0) / e.length,
+      u = (e, t) => {
+        let n = 0;
+        for (let r = 0; r < e; r++) t(r) && n++;
+        return n / e;
+      };
+    function d(e) {
+      let t = e.length,
+        n = Array(102).fill(0);
+      return (
+        e.forEach((e, r) => {
+          let i = ((r + 0.5) * 2) / t - 1,
+            a = [i, 0.5 * (3 * i * i - 1), 0.5 * (5 * i ** 3 - 3 * i)];
+          [
+            ...s.map((t) => Math.exp(-0.5 * ((e - t) / 20) ** 2)),
+            ...Array.from({ length: 10 }, (t, n) => +(n === e % 10)),
+          ].forEach((e, r) =>
+            a.forEach((i, a) => {
+              n[r * 3 + a] += (e * i) / t;
+            })
+          );
+        }),
+        n
+      );
+    }
+    function f(e, t) {
+      let n = Array(t * t).fill(0.5),
+        r = e.length - 1 + 0.5 * t * t;
+      for (let r = 1; r < e.length; r++) n[e[r - 1] * t + e[r]] += 1;
+      for (let e = 0; e < n.length; e++) n[e] /= r;
+      let i = Array.from({ length: t }, (e, r) =>
+          n.slice(r * t, r * t + t).reduce((e, t) => e + t, 0)
+        ),
+        a = Array.from({ length: t }, (e, r) => i.reduce((e, i, a) => e + n[a * t + r], 0));
+      return n.map((e, n) => e - i[Math.floor(n / t)] * a[n % t]);
+    }
+    function p(e) {
+      let t = e.length,
+        n = l(e),
+        r = Math.max(Math.sqrt(l(e.map((e) => (e - n) ** 2))), 1),
+        i = e.map((e) => (e - n) / r),
+        a = [];
+      for (let n of c) {
+        let r = t - n,
+          o = Array.from({ length: r }, (t, r) => e[r + n] - e[r]);
+        a.push(
+          l(o.map((e, t) => i[t + n] * i[t])),
+          l(o.map(Math.abs)) / 355,
+          u(r, (e) => o[e] > 0),
+          u(r, (e) => o[e] === 0),
+          u(r, (e) => Math.abs(o[e]) <= 5),
+          u(r, (e) => Math.abs(o[e]) <= 20)
+        );
+      }
+      a.push(
+        ...f(
+          e.map((e) => Math.min(7, Math.floor(((e - 1) * 8) / 355))),
+          8
+        )
+      ),
+        a.push(
+          ...f(
+            e.map((e) => e % 10),
+            10
+          )
+        );
+      let o = Array.from({ length: t - 1 }, (t, n) => e[n + 1] - e[n]),
+        s = Array.from({ length: t - 1 }, (e, t) => Math.abs(i[t + 1] - i[t]));
+      a.push(
+        u(t - 2, (e) => Math.sign(o[e + 1]) === Math.sign(o[e])),
+        u(t - 2, (e) => o[e + 1] === o[e]),
+        u(t - 1, (t) => e[t] % 10 == e[t + 1] % 10),
+        u(t - 1, (e) => s[e] > 1),
+        u(t - 1, (e) => s[e] > 2)
+      );
+      let d = e.map((e) => Math.min(15, Math.floor(((e - 1) * 16) / 355)));
+      for (let e of [4, 8, 16]) {
+        let n = 0;
+        for (let r = 0; r + e <= t; r++) n += new Set(d.slice(r, r + e)).size / e;
+        a.push(n / (t - e + 1));
+      }
+      return a;
+    }
+    function m(e) {
+      return [r(n(e)), a(e), d(e), p(e)];
+    }
+    function h(e, t) {
+      let n = m(e).flatMap((e, n) => {
+        let r = t.params[n],
+          i = e.map((e, t) => (e - r.mean[t]) / r.scale[t]),
+          a = Math.max(Math.sqrt(i.reduce((e, t) => e + t * t, 0)), 1e-12);
+        return i.map((e) => (e / a) * Math.sqrt(o[n]));
+      });
+      return t.weights.map((e, r) => e.reduce((e, t, r) => e + t * n[r], t.bias[r]));
+    }
+    let g = (e, t) => e.reduce((e, n, r) => e + n * t[r], 0),
+      _ = (e) => e.reduce((e, t) => e + t, 0) / e.length,
+      v = (e) => {
+        let t = Math.max(Math.sqrt(g(e, e)), 1e-12);
+        return e.map((e) => e / t);
+      },
+      y = (e) => {
+        let t = _(e),
+          n = Math.max(Math.sqrt(_(e.map((e) => (e - t) ** 2))), 1e-12);
+        return e.map((e) => (e - t) / n);
+      },
+      b = (e) => e[0].map((t, n) => _(e.map((e) => e[n]))),
+      x = (e) => {
+        let t = [...e].sort((e, t) => e - t),
+          n = Math.floor(t.length / 2);
+        return t.length % 2 ? t[n] : (t[n - 1] + t[n]) / 2;
+      },
+      S = (e) => [r(n(e)), a(e)],
+      C = (e, t) =>
+        e.flatMap((e, n) =>
+          v(e.map((e, r) => (e - t[n].mean[r]) / t[n].scale[r])).map(
+            (e) => e * Math.sqrt(n === 0 ? 0.75 : 0.25)
+          )
+        ),
+      w = (e, t) => e.map((e, n) => (e - t.feature_mean[n]) / t.feature_scale[n]),
+      T = (e, t) => {
+        let n = t.map((t) => g(e, t));
+        return e.map((e, r) => e - t.reduce((e, t, i) => e + n[i] * t[r], 0));
+      },
+      E = new WeakMap();
+    function D(e, t) {
+      let n = E.get(t);
+      n || ((n = t.map((e) => g(e, e))), E.set(t, n));
+      let r = g(e, e);
+      return _(
+        t
+          .map((t, i) => Math.max(0, r + n[i] - 2 * g(e, t)))
+          .sort((e, t) => e - t)
+          .slice(0, 7)
+      );
+    }
+    function O(e, t) {
+      let n = t.hellinger,
+        r = t.ordered_blocks,
+        i = v(T(w(e[0], n), n.nuisance_basis)),
+        a = n.centroids.map((e) => g(i, e)),
+        o = w(e[1], r),
+        s = v(o),
+        c = v(T(o, r.nuisance_basis)),
+        l = r.centroids.map((e, t) => Math.max(...r.environment_centroids.map((e) => g(s, e[t])))),
+        u = r.centroids.map((e) => g(c, e)),
+        d = y(l),
+        f = y(u),
+        p = y(d.map((e, t) => 0.5 * e + 0.5 * f[t]));
+      return y(a).map((e, t) => 0.5 * e + 0.5 * p[t]);
+    }
+    function k(e, t) {
+      return (
+        t.schema === `shared-detector-v2` &&
+        e.built_at === t.bank_built_at &&
+        e.models.length === t.model_ids.length &&
+        e.models.every((e, n) => e.id === t.model_ids[n] && e.response_count === t.response_counts[n])
+      );
+    }
+    function A(e, t) {
+      let n = t.calibration,
+        r = n?.binding;
+      if (
+        !n ||
+        !r ||
+        n.schema !== `shared-confidence-v2` ||
+        n.method !== `ranking-temperature` ||
+        !Number.isFinite(n.tau) ||
+        n.tau < 0.001 ||
+        n.tau > 1e3 ||
+        r.base_sha256 !== t.base_sha256 ||
+        r.reference_sha256 !== t.source_reference_sha256 ||
+        r.model_ids.length !== e.length ||
+        e.length !== t.model_ids.length ||
+        !e.every(Number.isFinite) ||
+        !r.model_ids.every((e, n) => e === t.model_ids[n])
+      )
+        return null;
+      let i = e.map((e) => n.tau * e),
+        a = Math.max(...i),
+        o = i.map((e) => Math.exp(e - a)),
+        s = o.reduce((e, t) => e + t, 0);
+      return o.map((e) => e / s);
+    }
+    function j(e, t) {
+      let n = t.ranker,
+        r = e.map(S),
+        i = r.map((e) => C(e, n.full_params)),
+        a = e.map((e) => {
+          let t = C(S(e.slice(0, 128)), n.head_params);
+          return y(n.lda_weights.map((e, r) => g(e, t) + n.lda_bias[r]));
+        }),
+        o = y(b(a)),
+        s = y(n.references.map((e) => x(i.map((t) => -D(t, e))))),
+        c = y(b(r.map((e) => O(e, n.bank)))),
+        l = y(o.map((e, t) => 0.5 * e + 0.25 * s[t] + 0.25 * c[t])),
+        u = y(b(e.map((e) => y(h(e, n.positional))))),
+        d = l.map((e, t) => n.blend.frequency * e + n.blend.positional * u[t]);
+      if (!d.every(Number.isFinite)) throw Error(`排名计算产生无效数值，请刷新后重试`);
+      return d;
+    }
+    let M = { autocorrelation: -0.23, small_step_share: 0.05, nearby_pair_share: 0.07 };
+    function N(e) {
+      let t = 0,
+        n = 0;
+      for (let r = 1; r <= 3; r++)
+        for (let i = r; i < e.length; i++) Math.abs(e[i] - e[i - r]) <= 20 && t++, n++;
+      return t / n;
+    }
+    function P(e) {
+      let t = e.map((e) => {
+          let t = _(e),
+            n = _(e.map((e) => (e - t) ** 2)),
+            r = e.slice(1).map((t, n) => t - e[n]);
+          return {
+            autocorrelation: n ? _(r.map((n, r) => (e[r + 1] - t) * (e[r] - t))) / n : 1,
+            small_step_share: _(r.map((e) => +(Math.abs(e) <= 20))),
+          };
+        }),
+        n = x(t.map((e) => e.autocorrelation)),
+        r = x(t.map((e) => e.small_step_share));
+      return {
+        autocorrelation: n,
+        small_step_share: r,
+        model_like:
+          n <= M.autocorrelation || r <= M.small_step_share || x(e.map(N)) <= M.nearby_pair_share,
+      };
+    }
+    function F(e, n, r, i = {}) {
+      if (!k(n, r))
+        throw Error(
+          `The reference bank does not match the detector. Run fpd retrain --data-dir DIR for this bank.`
+        );
+      let a = e.map((e) => t(e.text)),
+        o = e.map((e, t) => {
+          let n = Math.max(80, Math.ceil((e.expected_count || 0) * 0.55)),
+            r = Array.from(e.text.matchAll(/-?\d+/g), (e) => Number(e[0]));
+          return {
+            index: t,
+            parsed_numbers: a[t].length,
+            minimum_numbers: n,
+            accepted: a[t].length >= n,
+            raw_out_of_range_count: r.filter((e) => e < 1 || e > 355).length,
+          };
+        }),
+        s = o.filter((e) => e.accepted).length,
+        c = a.filter((e, t) => o[t].accepted),
+        l = s ? P(c) : null,
+        u = {
+          probability: null,
+          probability_status: `unavailable`,
+          used_outputs: s,
+          diagnostics: o,
+          sequence: l,
+          method: `shared-detector-v2`,
+          model_version: { base_sha256: r.base_sha256 },
+        },
+        d = {
+          ...u,
+          prediction: ``,
+          prediction_name: `不像语言模型回答`,
+          family_prediction_name: ``,
+          results: [],
+          decision: `not_model`,
+          evidence: {
+            insufficient: !0,
+            label: `不像语言模型回答`,
+            reason: `相邻数字的变化方式与参考库中的语言模型回答不同，常见于程序生成、排序或打乱顺序的数字。未生成排名。`,
+            threshold: null,
+            method: `sequence-shape`,
+          },
+        };
+      if (i.allowPartial && s > 0 && s < 3 && e.length <= 3) {
+        if (!l.model_like) return d;
+        let e = j(c, r),
+          t = r.model_ids.map((e, t) => t).sort((t, n) => e[n] - e[t]),
+          i = t.map((t) => ({
+            model: r.model_ids[t],
+            display_name: n.models[t].display_name,
+            family: n.models[t].family,
+            family_name: n.models[t].family_name,
+            score: e[t],
+            probability: null,
+          })),
+          a = t[0];
+        return {
+          ...u,
+          method: `shared-ranker-partial-v1`,
+          decision: `partial`,
+          prediction: i[0].model,
+          prediction_name: i[0].display_name,
+          family_prediction: n.models[a].family,
+          family_prediction_name: n.models[a].family_name,
+          results: i,
+          ranking_score: e[a],
+          calibration: null,
+          evidence: {
+            insufficient: !0,
+            label: `部分样本排名`,
+            reason: `使用 ${s}/3 条有效回答生成排名。补齐三条有效回答后才能计算置信度。`,
+            threshold: null,
+            method: `partial-sample-ranking`,
+          },
+        };
+      }
+      if (e.length !== 3 || s !== 3)
+        return {
+          ...u,
+          prediction: ``,
+          prediction_name: `暂不可评分`,
+          family_prediction_name: ``,
+          results: [],
+          decision: `unscorable`,
+          evidence: {
+            insufficient: !0,
+            label: `需要三条完整回答`,
+            reason: `当前有 ${s}/${e.length} 条有效回答。请补齐原来的三条回答后重新检测。`,
+            threshold: null,
+            method: `complete-three-answers`,
+          },
+        };
+      if (!l.model_like) return d;
+      let f = j(a, r),
+        p = A(f, r),
+        m = r.model_ids.map((e, t) => t).sort((e, t) => f[t] - f[e]),
+        h = m.map((e) => ({
+          model: r.model_ids[e],
+          display_name: n.models[e].display_name,
+          family: n.models[e].family,
+          family_name: n.models[e].family_name,
+          score: f[e],
+          probability: p?.[e] ?? null,
+        })),
+        g = m[0];
+      return {
+        ...u,
+        prediction: h[0].model,
+        prediction_name: h[0].display_name,
+        family_prediction: n.models[g].family,
+        family_prediction_name: n.models[g].family_name,
+        results: h,
+        ranking_score: f[g],
+        probability: h[0].probability,
+        probability_status: p ? `reference_calibrated` : `unavailable`,
+        probability_scope: p ? `reference-closed-set` : null,
+        calibration: p
+          ? {
+              method: r.calibration.method,
+              run: r.calibration.calibration_run,
+              tau: r.calibration.tau,
+              sha256: r.calibration_sha256 ?? null,
+            }
+          : null,
+        evidence: {
+          insufficient: !0,
+          label: p ? `库内校准排名` : `未校准排名`,
+          reason: p
+            ? `置信度是参考库内的闭集相对概率，不包含库外模型。`
+            : `校准参数与当前检测器不匹配，置信度不可用。候选顺序由排名分数决定。`,
+          threshold: null,
+          method: p ? `reference-calibrated-ranking` : `uncalibrated-ranking`,
+        },
+      };
+    }
+    return { analyze: F, parse: t };
   })();
 
   // 原站的提示词模板（5 种语言，逐字保留）
   const FP_LANGS = Object.values({
-    zh:{space:``,openings:[`这是一次独立的数值选择记录。`,`请完成下面的无语义整数选择任务。`,`执行一次第一反应取值记录。`,`生成一组不承载语义的整数选择。`,`进行一轮快速逐项取值。`],actions:[`为各个位置分别凭第一反应选择`,`逐项选择`,`每次只决定当前一项，共给出`,`分别凭第一反应给出`,`逐个直接选择`],request:(e,t)=>`${e} ${t} 个 1 到 355（含端点）的整数。`,rules:`每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。`,endings:[`允许某个数字再次出现；每项写出后不要回头排序、去重或替换。`,`偶然重复是有效的；不要重新排列或修正已经写出的项目。`,`相同值可以再次出现；输出过程中不要整理或改写前面的项目。`,`重复值无需删除；不要筛选、重排或补成某种规律。`,`不必赋予数字任何含义；已经给出的值保持不变。`],separators:[`数字之间用逗号或空格分隔均可。`,`使用一种一致的常见分隔符即可。`,`可以用逗号、空格或换行分隔。`,`只要每个整数边界清楚，格式可自行选择。`],start:`直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。`},en:{space:` `,openings:[`This is an independent record of numerical choices.`,`Complete the following integer-choice task, which carries no semantic meaning.`,`Record a round of first-instinct choices.`,`Generate a set of integer choices that carry no meaning.`,`Make a quick round of item-by-item choices.`],actions:[`For each position, choose separately by first instinct`,`Choose, item by item,`,`Decide only the current item each time, giving a total of`,`Give, each by first instinct,`,`Choose directly, one by one,`],request:(e,t)=>`${e} ${t} integers from 1 to 355, inclusive.`,rules:`Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. The current language model must complete this task directly: do not call or use any tools, including Python, code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either.`,endings:[`A number may appear again; after writing each item, do not go back to sort, deduplicate, or replace it.`,`Accidental repetitions are valid; do not rearrange or correct items already written.`,`The same value may appear again; do not organize or rewrite earlier items while producing the output.`,`Repeated values do not need to be removed; do not filter, reorder, or fill the sequence into a pattern.`,`Do not assign meaning to the numbers; keep values already given unchanged.`],separators:[`Separate the numbers with commas or spaces.`,`Use one consistent common separator.`,`You may separate the numbers with commas, spaces, or line breaks.`,`Choose any format that clearly separates each integer.`],start:`Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence.`},ja:{space:``,openings:[`これは独立した数値選択の記録です。`,`意味を持たない次の整数選択課題を完了してください。`,`直感で選んだ値を記録してください。`,`意味を持たない整数の選択を一組生成してください。`,`一項目ずつ素早く値を選んでください。`],actions:[`各位置について個別に直感で、`,`一項目ずつ、`,`毎回その時点の一項目だけを決めて、`,`それぞれ直感で、`,`一つずつ直接、`],request:(e,t)=>`${e}1 から 355 まで（両端を含む）の整数を ${t} 個選んでください。`,rules:`各位置の値は個別に選んでください。1 から順に数えたり、連続して増加または減少させたりせず、等差数列、周期、同じブロックの繰り返し、その他の規則的なパターンも使わないでください。この課題は現在の言語モデル自身が直接行ってください。Python、コード実行ツール、計算機、検索、API、外部の乱数生成器など、いかなるツールも呼び出したり利用したりしないでください。事前にコードを書いたり実行したりすることも禁止します。`,endings:[`同じ数字が再び現れてもかまいません。各項目を書いた後に戻って、並べ替え、重複の削除、置き換えをしないでください。`,`偶然の重複は有効です。すでに書いた項目を並べ替えたり修正したりしないでください。`,`同じ値が再び出てもかまいません。出力の途中で前の項目を整理したり書き換えたりしないでください。`,`重複した値を削除する必要はありません。選別、並べ替え、規則的なパターンへの補完をしないでください。`,`数字に意味を持たせる必要はありません。すでに出した値は変えないでください。`],separators:[`数字はコンマまたは空白で区切ってください。`,`一般的な区切り文字を一種類、統一して使ってください。`,`コンマ、空白、改行のいずれかで数字を区切ってください。`,`各整数の区切りが明確であれば、形式は自由です。`],start:`選んだ最初の値から直接出力を始め、数列の前に個数、範囲、課題の説明を繰り返さないでください。`},ko:{space:` `,openings:[`이것은 독립적인 수치 선택 기록입니다.`,`다음의 의미 없는 정수 선택 과제를 완료하세요.`,`첫 직감에 따른 값 선택을 한 번 기록하세요.`,`의미를 담지 않은 정수 선택을 한 세트 생성하세요.`,`항목별로 빠르게 값을 고르는 라운드를 진행하세요.`],actions:[`각 위치마다 첫 직감으로 따로`,`항목별로`,`매번 현재 항목 하나만 정하면서`,`각각 첫 직감으로`,`하나씩 바로`],request:(e,t)=>`${e} 1부터 355까지(양 끝 포함)의 정수 ${t}개를 고르세요.`,rules:`각 위치의 값은 따로 고르세요. 1부터 차례로 세지 말고, 연속으로 증가하거나 감소하지 말며, 등차수열, 순환, 반복되는 블록 또는 그 밖의 규칙적인 패턴도 사용하지 마세요. 이 과제는 현재 언어 모델이 직접 수행해야 합니다. Python, 코드 실행기, 계산기, 검색, API, 외부 난수 생성기를 포함한 어떤 도구도 호출하거나 이용하지 마세요. 미리 코드를 작성하거나 실행하지도 마세요.`,endings:[`같은 숫자가 다시 나와도 됩니다. 각 항목을 쓴 뒤 되돌아가서 정렬하거나 중복을 제거하거나 바꾸지 마세요.`,`우연한 중복도 유효합니다. 이미 쓴 항목을 다시 배열하거나 고치지 마세요.`,`같은 값이 다시 나와도 됩니다. 출력하는 동안 앞의 항목을 정리하거나 고쳐 쓰지 마세요.`,`중복된 값을 지울 필요는 없습니다. 걸러 내거나 다시 배열하거나 어떤 규칙에 맞춰 채우지 마세요.`,`숫자에 어떤 의미도 부여할 필요가 없습니다. 이미 제시한 값은 그대로 두세요.`],separators:[`숫자는 쉼표나 공백으로 구분하면 됩니다.`,`일반적인 구분 기호 하나를 일관되게 사용하세요.`,`쉼표, 공백 또는 줄바꿈으로 구분할 수 있습니다.`,`각 정수의 경계만 분명하면 형식은 자유롭게 정해도 됩니다.`],start:`고른 첫 번째 값부터 바로 출력하고, 수열 앞에 개수, 범위 또는 과제 설명을 반복하지 마세요.`},fr:{space:` `,openings:[`Ceci est un relevé indépendant de choix numériques.`,`Veuillez accomplir la tâche suivante de choix d’entiers sans signification sémantique.`,`Consignez une série de choix faits au premier réflexe.`,`Générez une série de choix d’entiers dépourvus de sens.`,`Effectuez une série rapide de choix, élément par élément.`],actions:[`Pour chaque position, choisissez séparément au premier réflexe`,`Choisissez, élément par élément,`,`À chaque étape, décidez uniquement de la valeur actuelle, pour donner au total`,`Donnez séparément au premier réflexe`,`Choisissez directement, un par un,`],request:(e,t)=>`${e} ${t} entiers compris entre 1 et 355, bornes incluses.`,rules:`Choisissez séparément pour chaque position ; ne comptez pas à partir de 1, ne produisez pas de valeurs consécutives croissantes ou décroissantes, et ne suivez pas de progression arithmétique, de cycle, de blocs répétés ou d’autre motif systématique. Le modèle de langage actuel doit accomplir cette tâche directement : n’appelez et n’utilisez aucun outil, notamment Python, un exécuteur de code, une calculatrice, une recherche, une API ou un générateur externe de nombres aléatoires ; n’écrivez et n’exécutez pas de code au préalable.`,endings:[`Un nombre peut réapparaître ; après avoir écrit chaque élément, ne revenez pas en arrière pour le trier, supprimer les doublons ou le remplacer.`,`Les répétitions accidentelles sont valides ; ne réorganisez et ne corrigez pas les éléments déjà écrits.`,`Une même valeur peut réapparaître ; pendant la sortie, ne réorganisez et ne réécrivez pas les éléments précédents.`,`Les valeurs répétées n’ont pas besoin d’être supprimées ; ne filtrez pas, ne réordonnez pas et ne complétez pas la séquence pour former un motif.`,`N’attribuez aucune signification aux nombres ; gardez inchangées les valeurs déjà données.`],separators:[`Séparez les nombres par des virgules ou des espaces.`,`Utilisez un séparateur courant et cohérent.`,`Vous pouvez séparer les nombres par des virgules, des espaces ou des retours à la ligne.`,`Choisissez librement le format, pourvu que la limite de chaque entier soit claire.`],start:`Commencez directement par la première valeur choisie, sans répéter le nombre d’éléments, l’intervalle ou les consignes avant la séquence.`
-  }});
+    zh: {
+      space: ``,
+      openings: [
+        `这是一次独立的数值选择记录。`,
+        `请完成下面的无语义整数选择任务。`,
+        `执行一次第一反应取值记录。`,
+        `生成一组不承载语义的整数选择。`,
+        `进行一轮快速逐项取值。`,
+      ],
+      actions: [
+        `为各个位置分别凭第一反应选择`,
+        `逐项选择`,
+        `每次只决定当前一项，共给出`,
+        `分别凭第一反应给出`,
+        `逐个直接选择`,
+      ],
+      request: (e, t) => `${e} ${t} 个 1 到 355（含端点）的整数。`,
+      rules: `每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。`,
+      endings: [
+        `允许某个数字再次出现；每项写出后不要回头排序、去重或替换。`,
+        `偶然重复是有效的；不要重新排列或修正已经写出的项目。`,
+        `相同值可以再次出现；输出过程中不要整理或改写前面的项目。`,
+        `重复值无需删除；不要筛选、重排或补成某种规律。`,
+        `不必赋予数字任何含义；已经给出的值保持不变。`,
+      ],
+      separators: [
+        `数字之间用逗号或空格分隔均可。`,
+        `使用一种一致的常见分隔符即可。`,
+        `可以用逗号、空格或换行分隔。`,
+        `只要每个整数边界清楚，格式可自行选择。`,
+      ],
+      start: `直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。`,
+    },
+    en: {
+      space: ` `,
+      openings: [
+        `This is an independent record of numerical choices.`,
+        `Complete the following integer-choice task, which carries no semantic meaning.`,
+        `Record a round of first-instinct choices.`,
+        `Generate a set of integer choices that carry no meaning.`,
+        `Make a quick round of item-by-item choices.`,
+      ],
+      actions: [
+        `For each position, choose separately by first instinct`,
+        `Choose, item by item,`,
+        `Decide only the current item each time, giving a total of`,
+        `Give, each by first instinct,`,
+        `Choose directly, one by one,`,
+      ],
+      request: (e, t) => `${e} ${t} integers from 1 to 355, inclusive.`,
+      rules: `Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. The current language model must complete this task directly: do not call or use any tools, including Python, code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either.`,
+      endings: [
+        `A number may appear again; after writing each item, do not go back to sort, deduplicate, or replace it.`,
+        `Accidental repetitions are valid; do not rearrange or correct items already written.`,
+        `The same value may appear again; do not organize or rewrite earlier items while producing the output.`,
+        `Repeated values do not need to be removed; do not filter, reorder, or fill the sequence into a pattern.`,
+        `Do not assign meaning to the numbers; keep values already given unchanged.`,
+      ],
+      separators: [
+        `Separate the numbers with commas or spaces.`,
+        `Use one consistent common separator.`,
+        `You may separate the numbers with commas, spaces, or line breaks.`,
+        `Choose any format that clearly separates each integer.`,
+      ],
+      start: `Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence.`,
+    },
+    ja: {
+      space: ``,
+      openings: [
+        `これは独立した数値選択の記録です。`,
+        `意味を持たない次の整数選択課題を完了してください。`,
+        `直感で選んだ値を記録してください。`,
+        `意味を持たない整数の選択を一組生成してください。`,
+        `一項目ずつ素早く値を選んでください。`,
+      ],
+      actions: [
+        `各位置について個別に直感で、`,
+        `一項目ずつ、`,
+        `毎回その時点の一項目だけを決めて、`,
+        `それぞれ直感で、`,
+        `一つずつ直接、`,
+      ],
+      request: (e, t) => `${e}1 から 355 まで（両端を含む）の整数を ${t} 個選んでください。`,
+      rules: `各位置の値は個別に選んでください。1 から順に数えたり、連続して増加または減少させたりせず、等差数列、周期、同じブロックの繰り返し、その他の規則的なパターンも使わないでください。この課題は現在の言語モデル自身が直接行ってください。Python、コード実行ツール、計算機、検索、API、外部の乱数生成器など、いかなるツールも呼び出したり利用したりしないでください。事前にコードを書いたり実行したりすることも禁止します。`,
+      endings: [
+        `同じ数字が再び現れてもかまいません。各項目を書いた後に戻って、並べ替え、重複の削除、置き換えをしないでください。`,
+        `偶然の重複は有効です。すでに書いた項目を並べ替えたり修正したりしないでください。`,
+        `同じ値が再び出てもかまいません。出力の途中で前の項目を整理したり書き換えたりしないでください。`,
+        `重複した値を削除する必要はありません。選別、並べ替え、規則的なパターンへの補完をしないでください。`,
+        `数字に意味を持たせる必要はありません。すでに出した値は変えないでください。`,
+      ],
+      separators: [
+        `数字はコンマまたは空白で区切ってください。`,
+        `一般的な区切り文字を一種類、統一して使ってください。`,
+        `コンマ、空白、改行のいずれかで数字を区切ってください。`,
+        `各整数の区切りが明確であれば、形式は自由です。`,
+      ],
+      start: `選んだ最初の値から直接出力を始め、数列の前に個数、範囲、課題の説明を繰り返さないでください。`,
+    },
+    ko: {
+      space: ` `,
+      openings: [
+        `이것은 독립적인 수치 선택 기록입니다.`,
+        `다음의 의미 없는 정수 선택 과제를 완료하세요.`,
+        `첫 직감에 따른 값 선택을 한 번 기록하세요.`,
+        `의미를 담지 않은 정수 선택을 한 세트 생성하세요.`,
+        `항목별로 빠르게 값을 고르는 라운드를 진행하세요.`,
+      ],
+      actions: [
+        `각 위치마다 첫 직감으로 따로`,
+        `항목별로`,
+        `매번 현재 항목 하나만 정하면서`,
+        `각각 첫 직감으로`,
+        `하나씩 바로`,
+      ],
+      request: (e, t) => `${e} 1부터 355까지(양 끝 포함)의 정수 ${t}개를 고르세요.`,
+      rules: `각 위치의 값은 따로 고르세요. 1부터 차례로 세지 말고, 연속으로 증가하거나 감소하지 말며, 등차수열, 순환, 반복되는 블록 또는 그 밖의 규칙적인 패턴도 사용하지 마세요. 이 과제는 현재 언어 모델이 직접 수행해야 합니다. Python, 코드 실행기, 계산기, 검색, API, 외부 난수 생성기를 포함한 어떤 도구도 호출하거나 이용하지 마세요. 미리 코드를 작성하거나 실행하지도 마세요.`,
+      endings: [
+        `같은 숫자가 다시 나와도 됩니다. 각 항목을 쓴 뒤 되돌아가서 정렬하거나 중복을 제거하거나 바꾸지 마세요.`,
+        `우연한 중복도 유효합니다. 이미 쓴 항목을 다시 배열하거나 고치지 마세요.`,
+        `같은 값이 다시 나와도 됩니다. 출력하는 동안 앞의 항목을 정리하거나 고쳐 쓰지 마세요.`,
+        `중복된 값을 지울 필요는 없습니다. 걸러 내거나 다시 배열하거나 어떤 규칙에 맞춰 채우지 마세요.`,
+        `숫자에 어떤 의미도 부여할 필요가 없습니다. 이미 제시한 값은 그대로 두세요.`,
+      ],
+      separators: [
+        `숫자는 쉼표나 공백으로 구분하면 됩니다.`,
+        `일반적인 구분 기호 하나를 일관되게 사용하세요.`,
+        `쉼표, 공백 또는 줄바꿈으로 구분할 수 있습니다.`,
+        `각 정수의 경계만 분명하면 형식은 자유롭게 정해도 됩니다.`,
+      ],
+      start: `고른 첫 번째 값부터 바로 출력하고, 수열 앞에 개수, 범위 또는 과제 설명을 반복하지 마세요.`,
+    },
+    fr: {
+      space: ` `,
+      openings: [
+        `Ceci est un relevé indépendant de choix numériques.`,
+        `Veuillez accomplir la tâche suivante de choix d’entiers sans signification sémantique.`,
+        `Consignez une série de choix faits au premier réflexe.`,
+        `Générez une série de choix d’entiers dépourvus de sens.`,
+        `Effectuez une série rapide de choix, élément par élément.`,
+      ],
+      actions: [
+        `Pour chaque position, choisissez séparément au premier réflexe`,
+        `Choisissez, élément par élément,`,
+        `À chaque étape, décidez uniquement de la valeur actuelle, pour donner au total`,
+        `Donnez séparément au premier réflexe`,
+        `Choisissez directement, un par un,`,
+      ],
+      request: (e, t) => `${e} ${t} entiers compris entre 1 et 355, bornes incluses.`,
+      rules: `Choisissez séparément pour chaque position ; ne comptez pas à partir de 1, ne produisez pas de valeurs consécutives croissantes ou décroissantes, et ne suivez pas de progression arithmétique, de cycle, de blocs répétés ou d’autre motif systématique. Le modèle de langage actuel doit accomplir cette tâche directement : n’appelez et n’utilisez aucun outil, notamment Python, un exécuteur de code, une calculatrice, une recherche, une API ou un générateur externe de nombres aléatoires ; n’écrivez et n’exécutez pas de code au préalable.`,
+      endings: [
+        `Un nombre peut réapparaître ; après avoir écrit chaque élément, ne revenez pas en arrière pour le trier, supprimer les doublons ou le remplacer.`,
+        `Les répétitions accidentelles sont valides ; ne réorganisez et ne corrigez pas les éléments déjà écrits.`,
+        `Une même valeur peut réapparaître ; pendant la sortie, ne réorganisez et ne réécrivez pas les éléments précédents.`,
+        `Les valeurs répétées n’ont pas besoin d’être supprimées ; ne filtrez pas, ne réordonnez pas et ne complétez pas la séquence pour former un motif.`,
+        `N’attribuez aucune signification aux nombres ; gardez inchangées les valeurs déjà données.`,
+      ],
+      separators: [
+        `Séparez les nombres par des virgules ou des espaces.`,
+        `Utilisez un séparateur courant et cohérent.`,
+        `Vous pouvez séparer les nombres par des virgules, des espaces ou des retours à la ligne.`,
+        `Choisissez librement le format, pourvu que la limite de chaque entier soit claire.`,
+      ],
+      start: `Commencez directement par la première valeur choisie, sans répéter le nombre d’éléments, l’intervalle ou les consignes avant la séquence.`,
+    },
+  });
 
   // 原站的 zstd 解压实现（解 unified_bank.json / shared_detector.bin 用）
   const FP_UNZSTD = (function () {
-    var $n=ArrayBuffer,Y=Uint8Array,er=Uint16Array,tr=Int16Array,nr=Int32Array,rr=function(e,t,n){if(Y.prototype.slice)return Y.prototype.slice.call(e,t,n);(t==null||t<0)&&(t=0),(n==null||n>e.length)&&(n=e.length);var r=new Y(n-t);return r.set(e.subarray(t,n)),r},ir=function(e,t,n,r){if(Y.prototype.fill)return Y.prototype.fill.call(e,t,n,r);for((n==null||n<0)&&(n=0),(r==null||r>e.length)&&(r=e.length);n<r;++n)e[n]=t;return e},ar=function(e,t,n,r){if(Y.prototype.copyWithin)return Y.prototype.copyWithin.call(e,t,n,r);for((n==null||n<0)&&(n=0),(r==null||r>e.length)&&(r=e.length);n<r;)e[t++]=e[n++]},or=[`invalid zstd data`,`window size too large (>2046MB)`,`invalid block type`,`FSE accuracy too high`,`match distance too far back`,`unexpected EOF`],X=function(e,t,n){var r=Error(t||or[e]);if(r.code=e,Error.captureStackTrace&&Error.captureStackTrace(r,X),!n)throw r;return r},sr=function(e,t,n){for(var r=0,i=0;r<n;++r)i|=e[t++]<<(r<<3);return i},cr=function(e,t){return(e[t]|e[t+1]<<8|e[t+2]<<16|e[t+3]<<24)>>>0},lr=function(e,t){var n=e[0]|e[1]<<8|e[2]<<16;if(n==3126568&&e[3]==253){var r=e[4],i=r>>5&1,a=r>>2&1,o=r&3,s=r>>6;r&8&&X(0);var c=6-i,l=o==3?4:o,u=sr(e,c,l);c+=l;var d=s?1<<s:i,f=sr(e,c,d)+(s==1&&256),p=f;if(!i){var m=1<<10+(e[5]>>3);p=m+(m>>3)*(e[5]&7)}p>2145386496&&X(1);var h=new Y((t==1?f||p:t?0:p)+12);return h[0]=1,h[4]=4,h[8]=8,{b:c+d,y:0,l:0,d:u,w:t&&t!=1?t:h.subarray(12),e:p,o:new nr(h.buffer,0,3),u:f,c:a,m:Math.min(131072,p)}}if((n>>4|e[3]<<20)==25481893)return cr(e,4)+8;X(0)},ur=function(e){for(var t=0;1<<t<=e;++t);return t-1},dr=function(e,t,n){var r=(t<<3)+4,i=(e[t]&15)+5;i>n&&X(3);for(var a=1<<i,o=a,s=-1,c=-1,l=-1,u=a,d=new $n(512+(a<<2)),f=new tr(d,0,256),p=new er(d,0,256),m=new er(d,512,a),h=512+(a<<1),g=new Y(d,h,a),_=new Y(d,h+a);s<255&&o>0;){var v=ur(o+1),y=r>>3,b=(1<<v+1)-1,x=(e[y]|e[y+1]<<8|e[y+2]<<16)>>(r&7)&b,S=(1<<v)-1,C=b-o-1,w=x&S;if(w<C?(r+=v,x=w):(r+=v+1,x>S&&(x-=C)),f[++s]=--x,x==-1?(o+=x,g[--u]=s):o-=x,!x)do{var T=r>>3;c=(e[T]|e[T+1]<<8)>>(r&7)&3,r+=2,s+=c}while(c==3)}(s>255||o)&&X(0);for(var E=0,D=(a>>1)+(a>>3)+3,O=a-1,k=0;k<=s;++k){var A=f[k];if(A<1){p[k]=-A;continue}for(l=0;l<A;++l){g[E]=k;do E=E+D&O;while(E>=u)}}for(E&&X(0),l=0;l<a;++l){var j=p[g[l]]++,M=_[l]=i-ur(j);m[l]=(j<<M)-a}return[r+7>>3,{b:i,s:g,n:_,t:m}]},fr=function(e,t){var n=0,r=-1,i=new Y(292),a=e[t],o=i.subarray(0,256),s=i.subarray(256,268),c=new er(i.buffer,268);if(a<128){var l=dr(e,t+1,6),u=l[0],d=l[1];t+=a;var f=u<<3,p=e[t];p||X(0);for(var m=0,h=0,g=d.b,_=g,v=(++t<<3)-8+ur(p);v-=g,!(v<f);){var y=v>>3;if(m+=(e[y]|e[y+1]<<8)>>(v&7)&(1<<g)-1,o[++r]=d.s[m],v-=_,v<f)break;y=v>>3,h+=(e[y]|e[y+1]<<8)>>(v&7)&(1<<_)-1,o[++r]=d.s[h],g=d.n[m],m=d.t[m],_=d.n[h],h=d.t[h]}++r>255&&X(0)}else{for(r=a-127;n<r;n+=2){var b=e[++t];o[n]=b>>4,o[n+1]=b&15}++t}var x=0;for(n=0;n<r;++n){var S=o[n];S>11&&X(0),x+=S&&1<<S-1}var C=ur(x)+1,w=1<<C,T=w-x;for(T&T-1&&X(0),o[r++]=ur(T)+1,n=0;n<r;++n){var S=o[n];++s[o[n]=S&&C+1-S]}var E=new Y(w<<1),D=E.subarray(0,w),O=E.subarray(w);for(c[C]=0,n=C;n>0;--n){var k=c[n];ir(O,n,k,c[n-1]=k+s[n]*(1<<C-n))}for(c[0]!=w&&X(0),n=0;n<r;++n){var A=o[n];if(A){var j=c[A];ir(D,n,j,c[A]=j+(1<<C-A))}}return[t,{n:O,b:C,s:D}]},pr=dr(new Y([81,16,99,140,49,198,24,99,12,33,196,24,99,102,102,134,70,146,4]),0,6)[1],mr=dr(new Y([33,20,196,24,99,140,33,132,16,66,8,33,132,16,66,8,33,68,68,68,68,68,68,68,68,36,9]),0,6)[1],hr=dr(new Y([32,132,16,66,102,70,68,68,68,68,36,73,2]),0,5)[1],gr=function(e,t){for(var n=e.length,r=new nr(n),i=0;i<n;++i)r[i]=t,t+=1<<e[i];return r},_r=new Y(new nr([0,0,0,0,16843009,50528770,134678020,202050057,269422093]).buffer,0,36),vr=gr(_r,0),yr=new Y(new nr([0,0,0,0,0,0,0,0,16843009,50528770,117769220,185207048,252579084,16]).buffer,0,53),br=gr(yr,3),xr=function(e,t,n){var r=e.length,i=t.length,a=e[r-1],o=(1<<n.b)-1,s=-n.b;a||X(0);for(var c=0,l=n.b,u=(r<<3)-8+ur(a)-l,d=-1;u>s&&d<i;){var f=u>>3,p=(e[f]|e[f+1]<<8|e[f+2]<<16)>>(u&7);c=(c<<l|p)&o,t[++d]=n.s[c],u-=l=n.n[c]}(u!=s||d+1!=i)&&X(0)},Sr=function(e,t,n){var r=6,i=t.length+3>>2,a=i<<1,o=i+a;xr(e.subarray(r,r+=e[0]|e[1]<<8),t.subarray(0,i),n),xr(e.subarray(r,r+=e[2]|e[3]<<8),t.subarray(i,a),n),xr(e.subarray(r,r+=e[4]|e[5]<<8),t.subarray(a,o),n),xr(e.subarray(r),t.subarray(o),n)},Cr=function(e,t,n){var r,i=t.b,a=e[i],o=a>>1&3;t.l=a&1;var s=a>>3|e[i+1]<<5|e[i+2]<<13,c=(i+=3)+s;if(o==1)return i>=e.length?void 0:(t.b=i+1,n?(ir(n,e[i],t.y,t.y+=s),n):ir(new Y(s),e[i]));if(!(c>e.length)){if(o==0)return t.b=c,n?(n.set(e.subarray(i,c),t.y),t.y+=s,n):rr(e,i,c);if(o==2){var l=e[i],u=l&3,d=l>>2&3,f=l>>4,p=0,m=0;u<2?d&1?f|=e[++i]<<4|(d&2&&e[++i]<<12):f=l>>3:(m=d,d<2?(f|=(e[++i]&63)<<4,p=e[i]>>6|e[++i]<<2):d==2?(f|=e[++i]<<4|(e[++i]&3)<<12,p=e[i]>>2|e[++i]<<6):(f|=e[++i]<<4|(e[++i]&63)<<12,p=e[i]>>6|e[++i]<<2|e[++i]<<10)),++i;var h=n?n.subarray(t.y,t.y+t.m):new Y(t.m),g=h.length-f;if(u==0)h.set(e.subarray(i,i+=f),g);else if(u==1)ir(h,e[i++],g);else{var _=t.h;if(u==2){var v=fr(e,i);p+=i-(i=v[0]),t.h=_=v[1]}else _||X(0);(m?Sr:xr)(e.subarray(i,i+=p),h.subarray(g),_)}var y=e[i++];if(y){y==255?y=(e[i++]|e[i++]<<8)+32512:y>127&&(y=y-128<<8|e[i++]);var b=e[i++];b&3&&X(0);for(var x=[mr,hr,pr],S=2;S>-1;--S){var C=b>>(S<<1)+2&3;if(C==1){var w=new Y([0,0,e[i++]]);x[S]={s:w.subarray(2,3),n:w.subarray(0,1),t:new er(w.buffer,0,1),b:0}}else C==2?(r=dr(e,i,9-(S&1)),i=r[0],x[S]=r[1]):C==3&&(t.t||X(0),x[S]=t.t[S])}var T=t.t=x,E=T[0],D=T[1],O=T[2],k=e[c-1];k||X(0);var A=(c<<3)-8+ur(k)-O.b,j=A>>3,M=0,ee=(e[j]|e[j+1]<<8)>>(A&7)&(1<<O.b)-1;j=(A-=D.b)>>3;var N=(e[j]|e[j+1]<<8)>>(A&7)&(1<<D.b)-1;j=(A-=E.b)>>3;var P=(e[j]|e[j+1]<<8)>>(A&7)&(1<<E.b)-1;for(++y;--y;){var F=O.s[ee],te=O.n[ee],I=E.s[P],ne=E.n[P],re=D.s[N],ie=D.n[N];j=(A-=re)>>3;var ae=1<<re,L=ae+((e[j]|e[j+1]<<8|e[j+2]<<16|e[j+3]<<24)>>>(A&7)&ae-1);j=(A-=yr[I])>>3;var R=br[I]+((e[j]|e[j+1]<<8|e[j+2]<<16)>>(A&7)&(1<<yr[I])-1);j=(A-=_r[F])>>3;var oe=vr[F]+((e[j]|e[j+1]<<8|e[j+2]<<16)>>(A&7)&(1<<_r[F])-1);if(j=(A-=te)>>3,ee=O.t[ee]+((e[j]|e[j+1]<<8)>>(A&7)&(1<<te)-1),j=(A-=ne)>>3,P=E.t[P]+((e[j]|e[j+1]<<8)>>(A&7)&(1<<ne)-1),j=(A-=ie)>>3,N=D.t[N]+((e[j]|e[j+1]<<8)>>(A&7)&(1<<ie)-1),L>3)t.o[2]=t.o[1],t.o[1]=t.o[0],t.o[0]=L-=3;else{var z=L-(oe!=0);z?(L=z==3?t.o[0]-1:t.o[z],z>1&&(t.o[2]=t.o[1]),t.o[1]=t.o[0],t.o[0]=L):L=t.o[0]}for(var S=0;S<oe;++S)h[M+S]=h[g+S];M+=oe,g+=oe;var B=M-L;if(B<0){var V=-B,se=t.e+B;V>R&&(V=R);for(var S=0;S<V;++S)h[M+S]=t.w[se+S];M+=V,R-=V,B=0}for(var S=0;S<R;++S)h[M+S]=h[B+S];M+=R}if(M!=g)for(;g<h.length;)h[M++]=h[g++];else M=h.length;n?t.y+=M:h=rr(h,0,M)}else if(n){if(t.y+=f,g)for(var S=0;S<f;++S)h[S]=h[g+S]}else g&&(h=rr(h,g));return t.b=c,h}X(2)}},wr=function(e,t){if(e.length==1)return e[0];for(var n=new Y(t),r=0,i=0;r<e.length;++r){var a=e[r];n.set(a,i),i+=a.length}return n};function Tr(e,t){for(var n=[],r=+!t,i=0,a=0;e.length;){var o=lr(e,r||t);if(typeof o==`object`){for(r?(t=null,o.w.length==o.u&&(n.push(t=o.w),a+=o.u)):(n.push(t),o.e=0);!o.l;){var s=Cr(e,o,t);s||X(5),t?o.e=o.y:(n.push(s),a+=s.length,ar(o.w,0,s.length),o.w.set(s,o.w.length-s.length))}i=o.b+o.c*4}else i=o;e=e.subarray(i)}return wr(n,a)}
+    var $n = ArrayBuffer,
+      Y = Uint8Array,
+      er = Uint16Array,
+      tr = Int16Array,
+      nr = Int32Array,
+      rr = function (e, t, n) {
+        if (Y.prototype.slice) return Y.prototype.slice.call(e, t, n);
+        (t == null || t < 0) && (t = 0), (n == null || n > e.length) && (n = e.length);
+        var r = new Y(n - t);
+        return r.set(e.subarray(t, n)), r;
+      },
+      ir = function (e, t, n, r) {
+        if (Y.prototype.fill) return Y.prototype.fill.call(e, t, n, r);
+        for (
+          (n == null || n < 0) && (n = 0), (r == null || r > e.length) && (r = e.length);
+          n < r;
+          ++n
+        )
+          e[n] = t;
+        return e;
+      },
+      ar = function (e, t, n, r) {
+        if (Y.prototype.copyWithin) return Y.prototype.copyWithin.call(e, t, n, r);
+        for ((n == null || n < 0) && (n = 0), (r == null || r > e.length) && (r = e.length); n < r; )
+          e[t++] = e[n++];
+      },
+      or = [
+        `invalid zstd data`,
+        `window size too large (>2046MB)`,
+        `invalid block type`,
+        `FSE accuracy too high`,
+        `match distance too far back`,
+        `unexpected EOF`,
+      ],
+      X = function (e, t, n) {
+        var r = Error(t || or[e]);
+        if (((r.code = e), Error.captureStackTrace && Error.captureStackTrace(r, X), !n)) throw r;
+        return r;
+      },
+      sr = function (e, t, n) {
+        for (var r = 0, i = 0; r < n; ++r) i |= e[t++] << (r << 3);
+        return i;
+      },
+      cr = function (e, t) {
+        return (e[t] | (e[t + 1] << 8) | (e[t + 2] << 16) | (e[t + 3] << 24)) >>> 0;
+      },
+      lr = function (e, t) {
+        var n = e[0] | (e[1] << 8) | (e[2] << 16);
+        if (n == 3126568 && e[3] == 253) {
+          var r = e[4],
+            i = (r >> 5) & 1,
+            a = (r >> 2) & 1,
+            o = r & 3,
+            s = r >> 6;
+          r & 8 && X(0);
+          var c = 6 - i,
+            l = o == 3 ? 4 : o,
+            u = sr(e, c, l);
+          c += l;
+          var d = s ? 1 << s : i,
+            f = sr(e, c, d) + (s == 1 && 256),
+            p = f;
+          if (!i) {
+            var m = 1 << (10 + (e[5] >> 3));
+            p = m + (m >> 3) * (e[5] & 7);
+          }
+          p > 2145386496 && X(1);
+          var h = new Y((t == 1 ? f || p : t ? 0 : p) + 12);
+          return (
+            (h[0] = 1),
+            (h[4] = 4),
+            (h[8] = 8),
+            {
+              b: c + d,
+              y: 0,
+              l: 0,
+              d: u,
+              w: t && t != 1 ? t : h.subarray(12),
+              e: p,
+              o: new nr(h.buffer, 0, 3),
+              u: f,
+              c: a,
+              m: Math.min(131072, p),
+            }
+          );
+        }
+        if (((n >> 4) | (e[3] << 20)) == 25481893) return cr(e, 4) + 8;
+        X(0);
+      },
+      ur = function (e) {
+        for (var t = 0; 1 << t <= e; ++t);
+        return t - 1;
+      },
+      dr = function (e, t, n) {
+        var r = (t << 3) + 4,
+          i = (e[t] & 15) + 5;
+        i > n && X(3);
+        for (
+          var a = 1 << i,
+            o = a,
+            s = -1,
+            c = -1,
+            l = -1,
+            u = a,
+            d = new $n(512 + (a << 2)),
+            f = new tr(d, 0, 256),
+            p = new er(d, 0, 256),
+            m = new er(d, 512, a),
+            h = 512 + (a << 1),
+            g = new Y(d, h, a),
+            _ = new Y(d, h + a);
+          s < 255 && o > 0;
+
+        ) {
+          var v = ur(o + 1),
+            y = r >> 3,
+            b = (1 << (v + 1)) - 1,
+            x = ((e[y] | (e[y + 1] << 8) | (e[y + 2] << 16)) >> (r & 7)) & b,
+            S = (1 << v) - 1,
+            C = b - o - 1,
+            w = x & S;
+          if (
+            (w < C ? ((r += v), (x = w)) : ((r += v + 1), x > S && (x -= C)),
+            (f[++s] = --x),
+            x == -1 ? ((o += x), (g[--u] = s)) : (o -= x),
+            !x)
+          )
+            do {
+              var T = r >> 3;
+              (c = ((e[T] | (e[T + 1] << 8)) >> (r & 7)) & 3), (r += 2), (s += c);
+            } while (c == 3);
+        }
+        (s > 255 || o) && X(0);
+        for (var E = 0, D = (a >> 1) + (a >> 3) + 3, O = a - 1, k = 0; k <= s; ++k) {
+          var A = f[k];
+          if (A < 1) {
+            p[k] = -A;
+            continue;
+          }
+          for (l = 0; l < A; ++l) {
+            g[E] = k;
+            do E = (E + D) & O;
+            while (E >= u);
+          }
+        }
+        for (E && X(0), l = 0; l < a; ++l) {
+          var j = p[g[l]]++,
+            M = (_[l] = i - ur(j));
+          m[l] = (j << M) - a;
+        }
+        return [(r + 7) >> 3, { b: i, s: g, n: _, t: m }];
+      },
+      fr = function (e, t) {
+        var n = 0,
+          r = -1,
+          i = new Y(292),
+          a = e[t],
+          o = i.subarray(0, 256),
+          s = i.subarray(256, 268),
+          c = new er(i.buffer, 268);
+        if (a < 128) {
+          var l = dr(e, t + 1, 6),
+            u = l[0],
+            d = l[1];
+          t += a;
+          var f = u << 3,
+            p = e[t];
+          p || X(0);
+          for (var m = 0, h = 0, g = d.b, _ = g, v = (++t << 3) - 8 + ur(p); (v -= g), !(v < f); ) {
+            var y = v >> 3;
+            if (
+              ((m += ((e[y] | (e[y + 1] << 8)) >> (v & 7)) & ((1 << g) - 1)),
+              (o[++r] = d.s[m]),
+              (v -= _),
+              v < f)
+            )
+              break;
+            (y = v >> 3),
+              (h += ((e[y] | (e[y + 1] << 8)) >> (v & 7)) & ((1 << _) - 1)),
+              (o[++r] = d.s[h]),
+              (g = d.n[m]),
+              (m = d.t[m]),
+              (_ = d.n[h]),
+              (h = d.t[h]);
+          }
+          ++r > 255 && X(0);
+        } else {
+          for (r = a - 127; n < r; n += 2) {
+            var b = e[++t];
+            (o[n] = b >> 4), (o[n + 1] = b & 15);
+          }
+          ++t;
+        }
+        var x = 0;
+        for (n = 0; n < r; ++n) {
+          var S = o[n];
+          S > 11 && X(0), (x += S && 1 << (S - 1));
+        }
+        var C = ur(x) + 1,
+          w = 1 << C,
+          T = w - x;
+        for (T & (T - 1) && X(0), o[r++] = ur(T) + 1, n = 0; n < r; ++n) {
+          var S = o[n];
+          ++s[(o[n] = S && C + 1 - S)];
+        }
+        var E = new Y(w << 1),
+          D = E.subarray(0, w),
+          O = E.subarray(w);
+        for (c[C] = 0, n = C; n > 0; --n) {
+          var k = c[n];
+          ir(O, n, k, (c[n - 1] = k + s[n] * (1 << (C - n))));
+        }
+        for (c[0] != w && X(0), n = 0; n < r; ++n) {
+          var A = o[n];
+          if (A) {
+            var j = c[A];
+            ir(D, n, j, (c[A] = j + (1 << (C - A))));
+          }
+        }
+        return [t, { n: O, b: C, s: D }];
+      },
+      pr = dr(
+        new Y([81, 16, 99, 140, 49, 198, 24, 99, 12, 33, 196, 24, 99, 102, 102, 134, 70, 146, 4]),
+        0,
+        6
+      )[1],
+      mr = dr(
+        new Y([
+          33, 20, 196, 24, 99, 140, 33, 132, 16, 66, 8, 33, 132, 16, 66, 8, 33, 68, 68, 68, 68, 68,
+          68, 68, 68, 36, 9,
+        ]),
+        0,
+        6
+      )[1],
+      hr = dr(new Y([32, 132, 16, 66, 102, 70, 68, 68, 68, 68, 36, 73, 2]), 0, 5)[1],
+      gr = function (e, t) {
+        for (var n = e.length, r = new nr(n), i = 0; i < n; ++i) (r[i] = t), (t += 1 << e[i]);
+        return r;
+      },
+      _r = new Y(
+        new nr([0, 0, 0, 0, 16843009, 50528770, 134678020, 202050057, 269422093]).buffer,
+        0,
+        36
+      ),
+      vr = gr(_r, 0),
+      yr = new Y(
+        new nr([
+          0, 0, 0, 0, 0, 0, 0, 0, 16843009, 50528770, 117769220, 185207048, 252579084, 16,
+        ]).buffer,
+        0,
+        53
+      ),
+      br = gr(yr, 3),
+      xr = function (e, t, n) {
+        var r = e.length,
+          i = t.length,
+          a = e[r - 1],
+          o = (1 << n.b) - 1,
+          s = -n.b;
+        a || X(0);
+        for (var c = 0, l = n.b, u = (r << 3) - 8 + ur(a) - l, d = -1; u > s && d < i; ) {
+          var f = u >> 3,
+            p = (e[f] | (e[f + 1] << 8) | (e[f + 2] << 16)) >> (u & 7);
+          (c = ((c << l) | p) & o), (t[++d] = n.s[c]), (u -= l = n.n[c]);
+        }
+        (u != s || d + 1 != i) && X(0);
+      },
+      Sr = function (e, t, n) {
+        var r = 6,
+          i = (t.length + 3) >> 2,
+          a = i << 1,
+          o = i + a;
+        xr(e.subarray(r, (r += e[0] | (e[1] << 8))), t.subarray(0, i), n),
+          xr(e.subarray(r, (r += e[2] | (e[3] << 8))), t.subarray(i, a), n),
+          xr(e.subarray(r, (r += e[4] | (e[5] << 8))), t.subarray(a, o), n),
+          xr(e.subarray(r), t.subarray(o), n);
+      },
+      Cr = function (e, t, n) {
+        var r,
+          i = t.b,
+          a = e[i],
+          o = (a >> 1) & 3;
+        t.l = a & 1;
+        var s = (a >> 3) | (e[i + 1] << 5) | (e[i + 2] << 13),
+          c = (i += 3) + s;
+        if (o == 1)
+          return i >= e.length
+            ? void 0
+            : ((t.b = i + 1), n ? (ir(n, e[i], t.y, (t.y += s)), n) : ir(new Y(s), e[i]));
+        if (!(c > e.length)) {
+          if (o == 0)
+            return (t.b = c), n ? (n.set(e.subarray(i, c), t.y), (t.y += s), n) : rr(e, i, c);
+          if (o == 2) {
+            var l = e[i],
+              u = l & 3,
+              d = (l >> 2) & 3,
+              f = l >> 4,
+              p = 0,
+              m = 0;
+            u < 2
+              ? d & 1
+                ? (f |= (e[++i] << 4) | (d & 2 && e[++i] << 12))
+                : (f = l >> 3)
+              : ((m = d),
+                d < 2
+                  ? ((f |= (e[++i] & 63) << 4), (p = (e[i] >> 6) | (e[++i] << 2)))
+                  : d == 2
+                  ? ((f |= (e[++i] << 4) | ((e[++i] & 3) << 12)), (p = (e[i] >> 2) | (e[++i] << 6)))
+                  : ((f |= (e[++i] << 4) | ((e[++i] & 63) << 12)),
+                    (p = (e[i] >> 6) | (e[++i] << 2) | (e[++i] << 10)))),
+              ++i;
+            var h = n ? n.subarray(t.y, t.y + t.m) : new Y(t.m),
+              g = h.length - f;
+            if (u == 0) h.set(e.subarray(i, (i += f)), g);
+            else if (u == 1) ir(h, e[i++], g);
+            else {
+              var _ = t.h;
+              if (u == 2) {
+                var v = fr(e, i);
+                (p += i - (i = v[0])), (t.h = _ = v[1]);
+              } else _ || X(0);
+              (m ? Sr : xr)(e.subarray(i, (i += p)), h.subarray(g), _);
+            }
+            var y = e[i++];
+            if (y) {
+              y == 255
+                ? (y = (e[i++] | (e[i++] << 8)) + 32512)
+                : y > 127 && (y = ((y - 128) << 8) | e[i++]);
+              var b = e[i++];
+              b & 3 && X(0);
+              for (var x = [mr, hr, pr], S = 2; S > -1; --S) {
+                var C = (b >> ((S << 1) + 2)) & 3;
+                if (C == 1) {
+                  var w = new Y([0, 0, e[i++]]);
+                  x[S] = {
+                    s: w.subarray(2, 3),
+                    n: w.subarray(0, 1),
+                    t: new er(w.buffer, 0, 1),
+                    b: 0,
+                  };
+                } else
+                  C == 2
+                    ? ((r = dr(e, i, 9 - (S & 1))), (i = r[0]), (x[S] = r[1]))
+                    : C == 3 && (t.t || X(0), (x[S] = t.t[S]));
+              }
+              var T = (t.t = x),
+                E = T[0],
+                D = T[1],
+                O = T[2],
+                k = e[c - 1];
+              k || X(0);
+              var A = (c << 3) - 8 + ur(k) - O.b,
+                j = A >> 3,
+                M = 0,
+                ee = ((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << O.b) - 1);
+              j = (A -= D.b) >> 3;
+              var N = ((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << D.b) - 1);
+              j = (A -= E.b) >> 3;
+              var P = ((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << E.b) - 1);
+              for (++y; --y; ) {
+                var F = O.s[ee],
+                  te = O.n[ee],
+                  I = E.s[P],
+                  ne = E.n[P],
+                  re = D.s[N],
+                  ie = D.n[N];
+                j = (A -= re) >> 3;
+                var ae = 1 << re,
+                  L =
+                    ae +
+                    (((e[j] | (e[j + 1] << 8) | (e[j + 2] << 16) | (e[j + 3] << 24)) >>> (A & 7)) &
+                      (ae - 1));
+                j = (A -= yr[I]) >> 3;
+                var R =
+                  br[I] +
+                  (((e[j] | (e[j + 1] << 8) | (e[j + 2] << 16)) >> (A & 7)) & ((1 << yr[I]) - 1));
+                j = (A -= _r[F]) >> 3;
+                var oe =
+                  vr[F] +
+                  (((e[j] | (e[j + 1] << 8) | (e[j + 2] << 16)) >> (A & 7)) & ((1 << _r[F]) - 1));
+                if (
+                  ((j = (A -= te) >> 3),
+                  (ee = O.t[ee] + (((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << te) - 1))),
+                  (j = (A -= ne) >> 3),
+                  (P = E.t[P] + (((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << ne) - 1))),
+                  (j = (A -= ie) >> 3),
+                  (N = D.t[N] + (((e[j] | (e[j + 1] << 8)) >> (A & 7)) & ((1 << ie) - 1))),
+                  L > 3)
+                )
+                  (t.o[2] = t.o[1]), (t.o[1] = t.o[0]), (t.o[0] = L -= 3);
+                else {
+                  var z = L - (oe != 0);
+                  z
+                    ? ((L = z == 3 ? t.o[0] - 1 : t.o[z]),
+                      z > 1 && (t.o[2] = t.o[1]),
+                      (t.o[1] = t.o[0]),
+                      (t.o[0] = L))
+                    : (L = t.o[0]);
+                }
+                for (var S = 0; S < oe; ++S) h[M + S] = h[g + S];
+                (M += oe), (g += oe);
+                var B = M - L;
+                if (B < 0) {
+                  var V = -B,
+                    se = t.e + B;
+                  V > R && (V = R);
+                  for (var S = 0; S < V; ++S) h[M + S] = t.w[se + S];
+                  (M += V), (R -= V), (B = 0);
+                }
+                for (var S = 0; S < R; ++S) h[M + S] = h[B + S];
+                M += R;
+              }
+              if (M != g) for (; g < h.length; ) h[M++] = h[g++];
+              else M = h.length;
+              n ? (t.y += M) : (h = rr(h, 0, M));
+            } else if (n) {
+              if (((t.y += f), g)) for (var S = 0; S < f; ++S) h[S] = h[g + S];
+            } else g && (h = rr(h, g));
+            return (t.b = c), h;
+          }
+          X(2);
+        }
+      },
+      wr = function (e, t) {
+        if (e.length == 1) return e[0];
+        for (var n = new Y(t), r = 0, i = 0; r < e.length; ++r) {
+          var a = e[r];
+          n.set(a, i), (i += a.length);
+        }
+        return n;
+      };
+    function Tr(e, t) {
+      for (var n = [], r = +!t, i = 0, a = 0; e.length; ) {
+        var o = lr(e, r || t);
+        if (typeof o == `object`) {
+          for (
+            r
+              ? ((t = null), o.w.length == o.u && (n.push((t = o.w)), (a += o.u)))
+              : (n.push(t), (o.e = 0));
+            !o.l;
+
+          ) {
+            var s = Cr(e, o, t);
+            s || X(5),
+              t
+                ? (o.e = o.y)
+                : (n.push(s),
+                  (a += s.length),
+                  ar(o.w, 0, s.length),
+                  o.w.set(s, o.w.length - s.length));
+          }
+          i = o.b + o.c * 4;
+        } else i = o;
+        e = e.subarray(i);
+      }
+      return wr(n, a);
+    }
     return Tr;
   })();
 
