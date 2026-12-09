@@ -2,7 +2,7 @@
 // @name         New API 模型广场 · 分组检测
 // @namespace    https://github.com/QuantumNous/new-api
 // @license      MIT
-// @version      1.5.19
+// @version      1.5.20
 // @description  在 New API / new-api 系列中转站「模型广场」的模型卡片右上角（复制模型名称按钮左侧）加检测按钮：点击列出该模型的所有分组，选中后调用游乐场接口 /pg/chat/completions，用当前登录账号向该分组下的该模型发一句 hi，展示输出 / 报错 / 等待时间 / TPS。
 // @author       Airis_
 // @match        *://*/*
@@ -538,6 +538,145 @@
     return out;
   }
 
+  /* 第三种卡片皮肤（cdn.sta1n.cn 等）：模型卡**根本没有复制按钮**。
+   * 卡片是 `<div class="bg-card group relative row-span-4 grid ...">`，
+   * 标题是 `h3[title="[次][抗截断]gemini-3.6-flash"]`，右上角只有一个「详情」按钮，
+   * 卡片下面挂着价格 / 成功率 / t/s 这些广场专有的统计。
+   *
+   * 以前只认「复制模型名称」按钮和 `.semi-card` / `[data-slot="card"]`，这类卡片
+   * 三条路全落空 → hasCandidateCards() 恒 false → confirmSite() 在发探测请求之前
+   * 就以 no-candidate 退出 → 整站一颗按钮都没有，连兜底胶囊都不出现。
+   *
+   * 判据：标题能读出模型名 + 卡片里只有一个这样的标题 + 卡内带广场统计信号。
+   * 「只有一个」这条挡掉整页骨架 / 模型列表容器；统计信号挡掉普通站点的文章卡片。 */
+  const CARD_SIGNAL = /成功率|请求|按次|按量|倍率|配额|缓存命中|tokens?\s*\/\s*s|\bt\/s\b|[$¥€]\s*\d|免费/i;
+
+  function modelNameIn(el) {
+    if (!el) return '';
+    const t = (el.getAttribute('title') || '').trim();
+    if (t) return modelNameFromText(t);
+    // 没有 title 时才读文本。标题里若带品牌图标（<svg><title>Gemini</title></svg>），
+    // textContent 会把品牌名拼进模型名（"Geminigemini-3.6-flash"），那种情况才克隆一遍剔除图标。
+    let txt = (el.textContent || '').trim();
+    if (el.querySelector && el.querySelector('svg, img')) txt = ownText(el);
+    return modelNameFromText(txt);
+  }
+
+  // 卡片里能读出模型名的标题有几个（>1 说明这是列表容器，不是一张卡）
+  function modelHeadingCount(card) {
+    let heads;
+    try {
+      heads = card.querySelectorAll('h1, h2, h3, h4, h5, [data-slot="card-title"]');
+    } catch (e) { return 0; }
+    let n = 0;
+    for (const h of heads) if (modelNameIn(h)) n += 1;
+    return n;
+  }
+
+  /* 广场专有的统计信号。要求至少命中两条：
+   * 单条「请求」「免费」在普通页面上太常见，两条同时出现且挂在一张「只有一个模型名
+   * 标题」的卡片上，才基本可以断定这是模型广场的卡片。 */
+  function hasPricingSignal(card) {
+    let hits = 0;
+    if (card.querySelector('[data-slot="status-badge"]')) hits += 1;
+    const t = textOf(card);
+    if (t) {
+      const seen = [];
+      const re = new RegExp(CARD_SIGNAL.source, 'gi');
+      let m;
+      while ((m = re.exec(t)) !== null) {
+        const k = m[0].toLowerCase().replace(/\s+/g, '');
+        if (seen.indexOf(k) < 0) { seen.push(k); hits += 1; }
+        if (hits >= 2) return true;
+      }
+    }
+    // 有些站把「成功率 99.5%」只放在 title 属性里（cdn.sta1n.cn 就是）
+    let titled;
+    try { titled = card.querySelectorAll('[title]'); } catch (e) { titled = []; }
+    let guard = 0;
+    for (const el of titled) {
+      if (guard > 40) break;
+      guard += 1;
+      if (CARD_SIGNAL.test(el.getAttribute('title') || '')) hits += 1;
+      if (hits >= 2) return true;
+    }
+    return false;
+  }
+
+  /* 从标题往上找「整张卡」。
+   * 不能「碰到第一个够大的就用」：卡片头部那一行本身就可能超过 80px（大图标 / 两行标题），
+   * 那时会把头部当成卡片，价格统计不在里面，hasPricingSignal 判负，整张卡就漏掉了。
+   * 所以一路往上，**记住最外层**那个仍然「只有一个模型名标题 + 带广场统计」的容器；
+   * 一旦某个祖先里出现第二个模型名标题（说明已经走到列表容器了），立刻停。 */
+  function cardOfHeading(head) {
+    let best = null;
+    let n = head;
+    for (let d = 0; d < 8 && n && n !== document.body && n !== document.documentElement; d += 1) {
+      const count = modelHeadingCount(n);
+      if (count > 1) break;               // 列表容器，往回退
+      if (count === 1) {
+        let r = null;
+        try { r = n.getBoundingClientRect(); } catch (e) { r = null; }
+        if (r && r.width >= 160 && r.height >= 60 &&
+            n.querySelector('button, [role="button"]') && hasPricingSignal(n)) best = n;
+      }
+      n = n.parentElement;
+    }
+    return best;
+  }
+
+  function pricingLikeCards(includeInjected) {
+    const out = [];
+    let heads;
+    try {
+      heads = document.querySelectorAll('h3[title], [data-slot="card-title"], h3, h4');
+    } catch (e) { return out; }
+    const cap = Math.min(heads.length, 600);
+    for (let i = 0; i < cap; i += 1) {
+      const head = heads[i];
+      if (!modelNameIn(head)) continue;
+      const card = cardOfHeading(head);
+      if (!card || out.indexOf(card) >= 0) continue;
+      // 注入时跳过已有按钮的卡；判定「页面上有没有候选卡片」时要连已注入的一起算，
+      // 否则全部注入完之后 looksLikePricingPage() 变 false，900ms 兜底 sweep 就停了，
+      // hover / 重渲染之后的复位也一起停。
+      if (!includeInjected && card.querySelector('[data-nad-detect]')) continue;
+      out.push(card);
+    }
+    return out;
+  }
+
+  // 没有复制按钮时，把检测图标挂到哪颗按钮左边：优先「详情 / 查看 / 更多」这类文案，
+  // 否则退到卡片**头部那一行**里最后一颗按钮（右上角那排小控件），再不行才用第一颗。
+  const DETAILISH = /^(详情|查看|详细|更多|detail|details|view|more|info)$/i;
+
+  function findAnchorButton(card) {
+    let btns;
+    try { btns = card.querySelectorAll('button, [role="button"]'); } catch (e) { return null; }
+    let first = null;
+    let lastInHead = null;
+    const cr = card.getBoundingClientRect();
+    const headBottom = cr.top + Math.min(cr.height, 96);
+    for (const b of btns) {
+      if (b.hasAttribute('data-nad-detect')) continue;
+      let r = null;
+      try { r = b.getBoundingClientRect(); } catch (e) { r = null; }
+      if (!r || !r.width || !r.height) continue;
+      if (!first) first = b;
+      const txt = ownText(b).trim();
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (DETAILISH.test(txt) || DETAILISH.test(aria)) return b;
+      // 头部那一行（卡片顶到标题下沿）里的控件：取最后一个（最靠右）
+      if (r.top <= headBottom) lastInHead = b;
+    }
+    return lastInHead || first;
+  }
+
+  // 这张卡上「检测按钮该插到谁左边」
+  function anchorButtonOf(card) {
+    return findCopyButton(card) || findAnchorButton(card);
+  }
+
   function hasCandidateCards() {
     if (copyishButtons().length) return true;
     // 老版 UI：复制按钮没有文案，只有 copy 图标 —— 这时要求卡片标题长得像模型名
@@ -551,6 +690,8 @@
     }
     // Semi Design 卡片
     if (semiModelCards().length) return true;
+    // 没有复制按钮的模型卡（cdn.sta1n.cn）：标题 + 广场统计信号
+    if (pricingLikeCards(true).length) return true;
     return false;
   }
 
@@ -4558,6 +4699,12 @@
   }
 
   const MODELISH = /^[A-Za-z0-9~][A-Za-z0-9._:\/\-|]{1,78}$/;
+  /* 方括号前缀 + ASCII 尾巴：`[次][抗截断]gemini-3.6-flash`、`[Cloud]Kimi-K3.1-Pro`、
+   * `[ASP]gemini-3.6-flash` 这类名字在中转站里非常普遍（方括号里标计费方式、渠道、
+   * 上游厂商），但整串过不了 MODELISH（第一个字符是 `[`）。以前的结果是：卡片标题
+   * 读不出模型名 → 整站被判成「没有候选卡片」→ 连探测请求都不发（cdn.sta1n.cn）。
+   * 尾巴里仍然不许有空格，所以 "Getting started" 这种自然语言标题照样被挡掉。 */
+  const TAG_PREFIXED = /^(?:\[[^\[\]]{1,16}\]){1,4}[A-Za-z0-9~][A-Za-z0-9._:\/\-|]{1,78}$/;
   const NAME_BLACKLIST = /^(default|auto|vip|svip|all|group|groups|model|models|copy|code|openai|anthropic|gemini|azure|input|output|cache|status|unknown)$/i;
 
   // /api/pricing 里有没有这个 model_name —— 有就是铁证，不必再猜形状。
@@ -4576,6 +4723,9 @@
     if (s.indexOf('://') >= 0 || /^www\./i.test(s)) return '';
     // 价格表里有这个名字 → 直接认，跳过下面所有形状判断与黑名单
     if (knownModelName(s)) return s;
+    // 方括号前缀的名字（`[次][抗截断]gemini-3.6-flash`）先过这条；
+    // 尾巴必须仍含拉丁字母，避免把 `[1][2]` 这种纯数字标签当成模型名
+    if (TAG_PREFIXED.test(s) && /[A-Za-z]/.test(s.replace(/\[[^\[\]]*\]/g, ''))) return s;
     if (!MODELISH.test(s)) return '';
     // 站点页头有「复制 URL / 复制链接」按钮，旁边的文字就是站点地址；
     // 那不是模型名，绝不能拿它去查价格表。
@@ -5414,14 +5564,15 @@
       const t = Date.now();
       if (!existing.__nadChecked || t - existing.__nadChecked > 700) {
         existing.__nadChecked = t;
-        fixPlacement(card, existing, findCopyButton(card), 0);
+        fixPlacement(card, existing, anchorButtonOf(card), 0);
       }
       return;
     }
-    const copyBtn = findCopyButton(card);
+    // 优先「复制模型名称」按钮；没有这类按钮的卡片（cdn.sta1n.cn）退到「详情」那排控件
+    const copyBtn = anchorButtonOf(card);
     const modelName = readModelName(card);
     if (!modelName) return;
-    // 必须真的找到「复制模型名称」按钮才注入。
+    // 必须真的找到可依附的控件才注入。
     // 以前这里允许「没有复制按钮但是 [data-slot="card"]」也插一个，
     // 结果普通站点的 shadcn 卡片也被插上检测图标。
     if (!copyBtn) return;
@@ -5628,6 +5779,9 @@
     for (let i = 0; i < cards.length; i++) injectIntoCard(cards[i]);
     const semi = semiModelCards();
     for (let i = 0; i < semi.length; i++) injectIntoCard(semi[i]);
+    // 没有复制按钮的模型卡（cdn.sta1n.cn 的 bg-card + h3[title] + 价格/成功率统计）
+    const plain = pricingLikeCards(false);
+    for (let i = 0; i < plain.length; i++) injectIntoCard(plain[i]);
     injectGeneric();
     pruneDuplicates();
     applyVeil();
@@ -5804,6 +5958,7 @@
         plaza: onPlazaPath(),
         candidates: hasCandidateCards(),
         copyishButtons: copyishButtons().length,
+        pricingLikeCards: pricingLikeCards(true).length,
         cards: document.querySelectorAll('[data-slot="card"]').length,
         buttons: document.querySelectorAll('[data-nad-detect]').length,
         ui: !!(ui.host && ui.host.isConnected),
